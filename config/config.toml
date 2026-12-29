@@ -1,0 +1,43 @@
+[active]
+profile = "deepseek"          # 当前使用哪个模型 profile
+
+[profiles.deepseek]
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"
+location = "cloud"            # cloud | local
+
+[profiles.qwen]
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+model = "qwen-plus"
+api_key_env = "DASHSCOPE_API_KEY"
+location = "cloud"
+
+[profiles.openai]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+location = "cloud"
+
+[profiles.ollama]
+base_url = "http://localhost:11434/v1"
+model = "qwen2.5:7b"          # 任意已 pull 的本地模型
+api_key_env = ""              # Ollama 不需要 key
+location = "local"
+
+[privacy]
+mode = "cloud_text"           # local_only | cloud_text | cloud_image（v1 不支持 cloud_image）
+
+[sheet]
+path = "D:/财务/发票台账.xlsx"  # 指向用户已有表格
+sheet_name = ""               # 空 = 第一个工作表
+header_row = 1
+
+[agent]
+max_turns = 8                 # 单轮对话内最多工具调用轮数
+
+[storage]
+sessions_dir = "data/sessions"
+uploads_dir = "data/uploads"
+backups_dir = "data/backups"
+eval_dir = "data/eval"

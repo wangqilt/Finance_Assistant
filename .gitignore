@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 本地数据与敏感配置
+data/
+config/secrets.env
+config/config.local.toml
+
+# 用户台账
+*.xlsx
+*.xlsm
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# 工具/执行记录
+.superpowers/

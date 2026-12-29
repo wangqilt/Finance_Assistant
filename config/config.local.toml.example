@@ -1,0 +1,14 @@
+# 机器相关覆盖配置示例：复制为 config/config.local.toml 后按需修改
+# 该文件不进 git，按 key 覆盖 config/config.toml
+
+[active]
+# profile = "ollama"
+
+[sheet]
+# path = "D:/另一台电脑/发票台账.xlsx"
+
+[privacy]
+# mode = "local_only"
+
+[storage]
+# sessions_dir = "D:/CloudSync/finance/sessions"

@@ -1,0 +1,7 @@
+# 键 = InvoiceRecord 英文字段名；值 = 台账表头文本（或列字母）
+invoice_number: 发票号码
+issue_date: 开票日期
+seller_name: 销售方
+amount_excl_tax: 金额(不含税)
+tax_amount: 税额
+total: 价税合计
