@@ -8,6 +8,23 @@
 - [x] 前端构建：`cd frontend && npm run build` 生成 `frontend/dist/index.html`
 - [x] 静态托管冒烟：TestClient `GET /` 返回 200 且包含 `id="app"`
 
+## 手机上传自动化验证（已执行）
+
+- [x] `tests/test_mobile_api.py`、`tests/test_inbox_api.py`、`tests/test_mobile_access.py`、`tests/test_inbox_worker.py`、`tests/test_concurrency.py` 通过
+- [x] 前端在新增手机上传面板后重新 `npm run build` 成功
+
+## 手机上传真实设备验收（待用户执行）
+
+1. [ ] 同 Wi-Fi 手机扫码进入 `/m`，页面显示已连接。
+2. [ ] 连续拍 3 张真实发票 → 桌面收件箱 3 条，逐条确认后台账各多一行，字段人工核对。
+3. [ ] 非发票截图 → `failed`/无待确认，无新增行。
+4. [ ] 重复上传同一张 → 提示已存在，不新增行。
+5. [ ] 台账含图表（副本）→ 确认被拒、原文件不变。
+6. [ ] 刷新二维码后旧手机页面上传 → 401 提示重新扫码。
+7. [ ] 关闭电脑应用后手机上传 → 显示连不上电脑的可读提示。
+8. [ ] 桌面会话/设置/图片接口用手机浏览器直接访问 IP → 403。
+9. [ ] 切换 `ollama` profile 后再传一张，记录小模型抽取/工具稳定性差异（如有）。
+
 ## 真实素材验收（待用户执行）
 
 准备：真实发票 ≥3 张、真实台账副本（`.xlsx`）、真实云端 API Key（如 DeepSeek）。
