@@ -37,6 +37,13 @@
           @confirm="onConfirm"
           @reject="onReject"
         />
+        <MobileUploadPanel v-if="settings?.mobile_enabled" @open-item="openInboxItem" />
+        <InvoiceConfirmCard
+          :pending="inboxTarget"
+          :message="inboxMessage"
+          @confirm="confirmInbox"
+          @reject="rejectInbox"
+        />
         <SettingsPanel :settings="settings" @profile-changed="onProfileChanged" />
       </aside>
     </main>
@@ -48,15 +55,19 @@ import { onMounted, ref } from 'vue'
 import ChatPanel from './components/ChatPanel.vue'
 import DropZone from './components/DropZone.vue'
 import InvoiceConfirmCard from './components/InvoiceConfirmCard.vue'
+import MobileUploadPanel from './components/MobileUploadPanel.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import {
   confirmAction,
+  confirmInboxItem,
   createSession,
   generateHandoff,
+  getInboxItem,
   getMessages,
   getSettings,
   listSessions,
   rejectAction,
+  rejectInboxItem,
   sendChat,
 } from './api.js'
 
@@ -66,6 +77,8 @@ const currentSessionId = ref(null)
 const messages = ref([])
 const pending = ref(null)
 const confirmMessage = ref('')
+const inboxTarget = ref(null)
+const inboxMessage = ref('')
 const handoff = ref('')
 const error = ref('')
 
@@ -183,6 +196,49 @@ async function onHandoff() {
 
 function onProfileChanged(newSettings) {
   settings.value = newSettings
+}
+
+async function openInboxItem(item) {
+  error.value = ''
+  try {
+    const detail = await getInboxItem(item.id)
+    inboxTarget.value = {
+      action_id: item.id,
+      tool: 'append_invoice',
+      preview: detail.record || {},
+    }
+    inboxMessage.value = detail.error || detail.message || ''
+  } catch (err) {
+    showError(err)
+  }
+}
+
+async function confirmInbox(record) {
+  if (!inboxTarget.value) return
+  error.value = ''
+  try {
+    const data = await confirmInboxItem(inboxTarget.value.action_id, record)
+    if (data.status === 'confirmed') {
+      inboxTarget.value = null
+      inboxMessage.value = ''
+    } else {
+      inboxMessage.value = data.message || '未写入：可能已存在'
+    }
+  } catch (err) {
+    inboxMessage.value = err.message
+  }
+}
+
+async function rejectInbox() {
+  if (!inboxTarget.value) return
+  error.value = ''
+  try {
+    await rejectInboxItem(inboxTarget.value.action_id)
+    inboxTarget.value = null
+    inboxMessage.value = ''
+  } catch (err) {
+    inboxMessage.value = err.message
+  }
 }
 </script>
 

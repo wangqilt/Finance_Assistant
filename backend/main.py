@@ -136,6 +136,7 @@ def _settings_payload(settings: Settings) -> dict[str, Any]:
         "model": profile.model,
         "privacy_mode": settings.privacy_mode,
         "sheet_path": settings.sheet_path,
+        "mobile_enabled": settings.mobile_enabled,
         "profiles": [
             {"name": name, "location": item.location, "model": item.model}
             for name, item in settings.profiles.items()

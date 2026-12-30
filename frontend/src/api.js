@@ -1,5 +1,26 @@
 async function request(path, options = {}) {
-  const response = await fetch(path, options)
+  const { method = 'GET', body, headers = {}, raw = false } = options
+  const finalHeaders = { 'X-Requested-With': 'finance-assistant', ...headers }
+  const init = { method, headers: finalHeaders }
+  if (body !== undefined) {
+    if (body instanceof FormData) {
+      init.body = body
+    } else {
+      if (!finalHeaders['Content-Type']) {
+        finalHeaders['Content-Type'] = 'application/json'
+      }
+      init.body = typeof body === 'string' ? body : JSON.stringify(body)
+    }
+  }
+
+  const response = await fetch(path, init)
+  if (raw) {
+    if (!response.ok) {
+      throw new Error(`请求失败（${response.status}）`)
+    }
+    return response.text()
+  }
+
   let data = {}
   try {
     data = await response.json()
@@ -13,11 +34,7 @@ async function request(path, options = {}) {
 }
 
 function jsonRequest(path, method, body) {
-  return request(path, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
+  return request(path, { method, body })
 }
 
 export function getSettings() {
@@ -68,4 +85,37 @@ export function rejectAction(sessionId, actionId) {
 
 export function generateHandoff(sessionId) {
   return request(`/api/sessions/${sessionId}/handoff`, { method: 'POST' })
+}
+
+export function getMobileLink(ip) {
+  const query = ip ? `?ip=${encodeURIComponent(ip)}` : ''
+  return request(`/api/mobile/link${query}`)
+}
+
+export function rotateMobileToken() {
+  return request('/api/mobile/token/rotate', { method: 'POST' })
+}
+
+export function listInbox() {
+  return request('/api/inbox')
+}
+
+export function getInboxItem(id) {
+  return request(`/api/inbox/${id}`)
+}
+
+export function confirmInboxItem(id, record) {
+  return jsonRequest(`/api/inbox/${id}/confirm`, 'POST', { record })
+}
+
+export function rejectInboxItem(id) {
+  return request(`/api/inbox/${id}/reject`, { method: 'POST' })
+}
+
+export function retryInboxItem(id) {
+  return request(`/api/inbox/${id}/retry`, { method: 'POST' })
+}
+
+export function inboxImageUrl(imageId) {
+  return `/api/images/${imageId}`
 }
