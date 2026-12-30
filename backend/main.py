@@ -8,6 +8,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.agent.loop import AgentLoop
@@ -300,6 +301,10 @@ def create_app(settings: Settings | None = None, provider: Any | None = None) ->
         markdown = build_handoff_markdown(messages, app.state.provider)
         path = app.state.sessions.write_handoff(session_id, markdown)
         return {"markdown": markdown, "path": str(path)}
+
+    dist_dir = Path(settings.root) / "frontend" / "dist"
+    if (dist_dir / "index.html").exists():
+        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="ui")
 
     return app
 
