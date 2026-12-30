@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -7,9 +8,11 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from backend.agent.loop import AgentLoop
 from backend.agent.session import SessionStore
+from backend.agent.tools import ToolError
 from backend.config import ConfigError, Settings, load_settings, write_local_overrides
 from backend.invoice.ocr import CachedOcrEngine, OcrEngine, RapidOcrEngine
 from backend.invoice.tools import ToolContext, build_registry
@@ -36,6 +39,48 @@ class ProfileBody(BaseModel):
 
 class SessionBody(BaseModel):
     title: str = ""
+
+
+class ChatBody(BaseModel):
+    text: str
+    image_id: str | None = None
+
+
+class ConfirmBody(BaseModel):
+    action_id: str
+    record: dict[str, Any] = Field(default_factory=dict)
+
+
+class RejectBody(BaseModel):
+    action_id: str
+
+
+def build_handoff_markdown(messages: list[dict[str, Any]], provider: Any) -> str:
+    recent = messages[-40:]
+    lines: list[str] = []
+    for message in recent:
+        role = message.get("role", "?")
+        content = message.get("content")
+        if content:
+            lines.append(f"{role}: {content}")
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            lines.append(f"{role} (tool_calls): {json.dumps(tool_calls, ensure_ascii=False)}")
+    transcript = "\n".join(lines)
+    prompt = f"""请只依据下面的会话内容，写一份中文交接摘要（Markdown），包含：
+## 目标
+## 已完成动作（写入了哪几张发票）
+## 关键数据与文件路径
+## 未决问题
+## 下一步建议
+
+只依据会话内容，不编造未发生的动作；没有信息的部分写「无」。
+
+会话内容：
+{transcript}
+"""
+    reply = provider.chat([{"role": "user", "content": prompt}], tools=None)
+    return reply.content or ""
 
 
 def _build_provider(settings: Settings) -> OpenAICompatProvider:
@@ -156,6 +201,105 @@ def create_app(settings: Settings | None = None, provider: Any | None = None) ->
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="会话不存在") from exc
         return {"messages": messages}
+
+    def _session_messages(session_id: str) -> list[dict[str, Any]]:
+        try:
+            return app.state.sessions.messages(session_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="会话不存在") from exc
+
+    def _run_loop(session_id: str, messages: list[dict[str, Any]], before: int):
+        current: Settings = app.state.settings
+        loop = AgentLoop(
+            app.state.provider,
+            app.state.registry,
+            max_turns=current.max_turns,
+        )
+        outcome = loop.run(messages)
+        for entry in messages[before:]:
+            app.state.sessions.append(session_id, entry)
+        if outcome.pending is not None:
+            app.state.pending[outcome.pending.action_id] = outcome.pending
+        return outcome
+
+    @app.post("/api/sessions/{session_id}/chat")
+    def chat(session_id: str, body: ChatBody) -> dict[str, Any]:
+        messages = _session_messages(session_id)
+        before = len(messages)
+        content = body.text
+        if body.image_id:
+            content = f"（图片 image_id={body.image_id}）{content}"
+        messages.append({"role": "user", "content": content})
+        outcome = _run_loop(session_id, messages, before)
+        pending = outcome.pending
+        return {
+            "content": outcome.content,
+            "pending": (
+                {
+                    "action_id": pending.action_id,
+                    "tool": pending.tool,
+                    "preview": pending.arguments,
+                }
+                if pending is not None
+                else None
+            ),
+        }
+
+    @app.post("/api/sessions/{session_id}/confirm")
+    def confirm(session_id: str, body: ConfirmBody) -> dict[str, Any]:
+        messages = _session_messages(session_id)
+        pending = app.state.pending.pop(body.action_id, None)
+        if pending is None:
+            raise HTTPException(status_code=404, detail="待确认动作不存在或已处理")
+        app.state.registry.take_pending(body.action_id)
+
+        arguments = body.record if pending.tool == "append_invoice" else pending.arguments
+        try:
+            result = app.state.registry.execute_confirmed(pending.tool, arguments)
+            result_content = result.content
+        except ToolError as exc:
+            result_content = str(exc)
+
+        tool_message = {
+            "role": "tool",
+            "tool_call_id": pending.tool_call_id,
+            "content": result_content,
+        }
+        messages.append(tool_message)
+        app.state.sessions.append(session_id, tool_message)
+        before = len(messages)
+        outcome = _run_loop(session_id, messages, before)
+        try:
+            written = json.loads(result_content).get("status") == "written"
+        except (json.JSONDecodeError, AttributeError):
+            written = False
+        return {"content": outcome.content or "", "written": written}
+
+    @app.post("/api/sessions/{session_id}/reject")
+    def reject(session_id: str, body: RejectBody) -> dict[str, Any]:
+        messages = _session_messages(session_id)
+        pending = app.state.pending.pop(body.action_id, None)
+        if pending is None:
+            raise HTTPException(status_code=404, detail="待确认动作不存在或已处理")
+        app.state.registry.take_pending(body.action_id)
+
+        tool_message = {
+            "role": "tool",
+            "tool_call_id": pending.tool_call_id,
+            "content": "用户已取消本次写入",
+        }
+        messages.append(tool_message)
+        app.state.sessions.append(session_id, tool_message)
+        before = len(messages)
+        outcome = _run_loop(session_id, messages, before)
+        return {"content": outcome.content or ""}
+
+    @app.post("/api/sessions/{session_id}/handoff")
+    def handoff(session_id: str) -> dict[str, str]:
+        messages = _session_messages(session_id)
+        markdown = build_handoff_markdown(messages, app.state.provider)
+        path = app.state.sessions.write_handoff(session_id, markdown)
+        return {"markdown": markdown, "path": str(path)}
 
     return app
 

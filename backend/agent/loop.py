@@ -76,6 +76,10 @@ class AgentLoop:
                     )
                     continue
 
+                if result.pending is not None:
+                    pending = result.pending
+                    break
+
                 messages.append(
                     {
                         "role": "tool",
@@ -83,9 +87,6 @@ class AgentLoop:
                         "content": result.content,
                     }
                 )
-                if result.pending is not None:
-                    pending = result.pending
-                    break
 
             if pending is not None:
                 return LoopOutcome(None, messages, pending)
