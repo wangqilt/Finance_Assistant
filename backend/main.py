@@ -32,6 +32,7 @@ from backend.mobile import (
     require_mobile_token,
     select_lan_ip,
 )
+from backend.paths import ensure_user_layout, get_app_root, resource_path
 from backend.providers.openai_compat import OpenAICompatProvider
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -149,7 +150,10 @@ def create_app(
     provider: Any | None = None,
     inbox_worker: Any | None = None,
 ) -> FastAPI:
-    settings = settings if settings is not None else load_settings()
+    if settings is None:
+        root = get_app_root()
+        ensure_user_layout(root)
+        settings = load_settings(root)
     settings.check_privacy()
     provider = provider if provider is not None else _build_provider(settings)
 
@@ -375,7 +379,7 @@ def create_app(
         @app.get("/m")
         def mobile_page() -> FileResponse:
             return FileResponse(
-                Path(__file__).parent / "static" / "m.html",
+                resource_path("backend", "static", "m.html"),
                 media_type="text/html",
             )
 
@@ -529,7 +533,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="图片不存在")
         return FileResponse(matches[0])
 
-    dist_dir = Path(settings.root) / "frontend" / "dist"
+    dist_dir = resource_path("frontend", "dist")
     if (dist_dir / "index.html").exists():
         app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="ui")
 

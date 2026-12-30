@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from backend.paths import get_app_root
+
 
 class ConfigError(Exception):
     """配置错误：路径、profile、隐私模式或密钥不满足要求。"""
@@ -107,7 +109,7 @@ def _resolve_dir(root: Path, value: str) -> Path:
 
 
 def load_settings(root: Path | None = None) -> Settings:
-    root = Path(root).resolve() if root is not None else Path(__file__).resolve().parents[1]
+    root = Path(root).resolve() if root is not None else get_app_root()
 
     base = _read_toml(root / "config" / "config.toml")
     if not base:
