@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -12,7 +13,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from backend.agent.loop import AgentLoop
 from backend.agent.session import SessionStore
@@ -21,6 +22,7 @@ from backend.config import ConfigError, Settings, load_settings, write_local_ove
 from backend.inbox.store import InboxStore
 from backend.inbox.worker import InboxProcessor, InboxWorker
 from backend.invoice.ocr import CachedOcrEngine, OcrEngine, RapidOcrEngine
+from backend.invoice.schema import InvoiceRecord
 from backend.invoice.sheet import find_existing, load_mapping
 from backend.invoice.tools import ToolContext, build_registry
 from backend.mobile import (
@@ -67,6 +69,10 @@ class ConfirmBody(BaseModel):
 
 class RejectBody(BaseModel):
     action_id: str
+
+
+class InboxConfirmBody(BaseModel):
+    record: dict[str, Any] = Field(default_factory=dict)
 
 
 def build_handoff_markdown(messages: list[dict[str, Any]], provider: Any) -> str:
@@ -423,6 +429,104 @@ def create_app(
         def mobile_rotate_token() -> dict[str, str]:
             mobile.rotate()
             return {"status": "ok"}
+
+    @app.get("/api/inbox")
+    def list_inbox() -> dict[str, Any]:
+        return {
+            "items": [
+                item.model_dump(mode="json", exclude={"ocr_text"})
+                for item in app.state.inbox.list()
+            ]
+        }
+
+    @app.get("/api/inbox/{item_id}")
+    def get_inbox_item(item_id: str) -> dict[str, Any]:
+        try:
+            item = app.state.inbox.get(item_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
+        return item.model_dump(mode="json")
+
+    @app.post("/api/inbox/{item_id}/confirm")
+    def confirm_inbox_item(item_id: str, body: InboxConfirmBody) -> dict[str, Any]:
+        try:
+            item = app.state.inbox.get(item_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
+        if item.status != "pending_confirmation":
+            raise HTTPException(status_code=409, detail=f"条目状态为 {item.status}，不能确认")
+
+        try:
+            validated = InvoiceRecord.model_validate(body.record)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            result = app.state.registry.execute_confirmed(
+                "append_invoice", validated.model_dump(mode="json")
+            )
+            result_content = result.content
+        except ToolError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        try:
+            data = json.loads(result_content)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=409, detail=result_content) from exc
+
+        if "error" in data:
+            raise HTTPException(status_code=409, detail=str(data["error"]))
+
+        status = data.get("status")
+        row = data.get("row")
+        message = data.get("message", "")
+        record_dict = validated.model_dump(mode="json")
+        if status == "written":
+            app.state.inbox.update(
+                item_id,
+                status="confirmed",
+                record=record_dict,
+                written_row=row,
+                message=message,
+                error=None,
+            )
+            return {"status": "confirmed", "row": row, "message": message}
+        if status == "duplicate":
+            app.state.inbox.update(item_id, message=message)
+            return {"status": "duplicate", "row": row, "message": message}
+        raise HTTPException(status_code=409, detail=message or "写入失败")
+
+    @app.post("/api/inbox/{item_id}/reject")
+    def reject_inbox_item(item_id: str) -> dict[str, str]:
+        try:
+            item = app.state.inbox.get(item_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
+        if item.status != "pending_confirmation":
+            raise HTTPException(status_code=409, detail=f"条目状态为 {item.status}，不能放弃")
+        app.state.inbox.update(item_id, status="dismissed", message="用户已放弃", error=None)
+        return {"status": "dismissed"}
+
+    @app.post("/api/inbox/{item_id}/retry")
+    def retry_inbox_item(item_id: str) -> dict[str, str]:
+        try:
+            item = app.state.inbox.get(item_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
+        if item.status != "failed":
+            raise HTTPException(status_code=409, detail=f"条目状态为 {item.status}，不能重试")
+        app.state.inbox.update(item_id, status="uploaded", error=None, message=None)
+        app.state.inbox_worker.enqueue(item_id)
+        return {"status": "uploaded"}
+
+    @app.get("/api/images/{image_id}")
+    def get_image(image_id: str) -> FileResponse:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", image_id):
+            raise HTTPException(status_code=404, detail="图片不存在")
+        matches = sorted(app.state.settings.uploads_dir.glob(f"{image_id}.*"))
+        if not matches:
+            raise HTTPException(status_code=404, detail="图片不存在")
+        return FileResponse(matches[0])
 
     dist_dir = Path(settings.root) / "frontend" / "dist"
     if (dist_dir / "index.html").exists():
