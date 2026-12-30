@@ -47,7 +47,16 @@ def open_browser_when_ready(url: str, delay: float = 1.5) -> threading.Timer:
     return timer
 
 
+def _safe_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _safe_console()
     parser = argparse.ArgumentParser(prog="FinanceAssistant")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = parser.parse_args(argv)

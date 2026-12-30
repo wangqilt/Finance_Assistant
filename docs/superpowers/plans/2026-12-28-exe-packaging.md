@@ -291,7 +291,7 @@ pyinstaller>=6
   - `build_command` 返回 `[python, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", str(distpath), "--workpath", str(workpath), str(spec)]`。
   - `main(argv=None)`：`--onefile` 标志；root 为仓库根（`Path(__file__).resolve().parents[1]`）；缺失前置项打印到 stderr 返回 1；`env = os.environ.copy()`，若 onefile 设 `env["FINANCE_ONE_FILE"] = "1"`；`subprocess.run(cmd, cwd=root, env=env)`；返回码非 0 返回该码；成功打印 onedir `release/FinanceAssistant/FinanceAssistant.exe` 或 onefile `release/FinanceAssistant.exe`；返回 0。
 - `exe_packaging/FinanceAssistant.spec`：
-  - `ROOT = Path(SPECPATH).resolve().parents[1]`；`ONE_FILE = os.environ.get("FINANCE_ONE_FILE") == "1"`。
+  - `ROOT = Path(SPECPATH).resolve().parent`（`SPECPATH` 在 PyInstaller 中是 spec 所在目录）；`ONE_FILE = os.environ.get("FINANCE_ONE_FILE") == "1"`。
   - `datas`：`frontend/dist` → `frontend/dist`、`backend/static` → `backend/static`、`config/config.toml`/`config/column_mapping.yaml`/`config/secrets.env.example` → `config`；再 `extend(collect_all("rapidocr_onnxruntime"))` 的数据/二进制/隐藏导入；`binaries.extend(collect_dynamic_libs("onnxruntime"))`。
   - `hiddenimports` 加上 `collect_submodules("uvicorn")`。
   - `Analysis([str(ROOT / "packaging" / "entry.py")], pathex=[str(ROOT)], datas=datas, binaries=binaries, hiddenimports=hiddenimports, ...)`。
