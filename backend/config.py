@@ -33,6 +33,10 @@ class Settings(BaseModel):
     uploads_dir: Path
     backups_dir: Path
     eval_dir: Path
+    mobile_enabled: bool = False
+    mobile_host: str = "127.0.0.1"
+    mobile_port: int = 8000
+    inbox_dir: Path = Path("data/inbox")
 
     def profile(self) -> Profile:
         try:
@@ -120,8 +124,15 @@ def load_settings(root: Path | None = None) -> Settings:
         sheet = merged.get("sheet", {})
         agent = merged.get("agent", {})
         storage = merged.get("storage", {})
+        mobile_section = merged.get("mobile", {})
     except (KeyError, TypeError) as exc:
         raise ConfigError(f"配置缺少必需字段: {exc}") from exc
+
+    mobile_enabled = bool(mobile_section.get("enabled", False))
+    mobile_host = str(
+        mobile_section.get("host", "0.0.0.0" if mobile_enabled else "127.0.0.1")
+    )
+    mobile_port = int(mobile_section.get("port", 8000))
 
     return Settings(
         root=root,
@@ -136,6 +147,10 @@ def load_settings(root: Path | None = None) -> Settings:
         uploads_dir=_resolve_dir(root, storage.get("uploads_dir", "data/uploads")),
         backups_dir=_resolve_dir(root, storage.get("backups_dir", "data/backups")),
         eval_dir=_resolve_dir(root, storage.get("eval_dir", "data/eval")),
+        mobile_enabled=mobile_enabled,
+        mobile_host=mobile_host,
+        mobile_port=mobile_port,
+        inbox_dir=_resolve_dir(root, storage.get("inbox_dir", "data/inbox")),
     )
 
 
