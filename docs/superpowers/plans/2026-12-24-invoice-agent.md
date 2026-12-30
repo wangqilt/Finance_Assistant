@@ -47,7 +47,7 @@ EXE 打包计划在基础计划与手机上传计划完成后修改：
 
 - Task 1 `backend/config.py`：`load_settings` 默认根改为 `get_app_root()`；`backend/main.py` 的 `create_app` 未传 settings 时先 `ensure_user_layout()`。
 - Task 12/14 `backend/main.py`：前端 `frontend/dist` 与手机页 `m.html` 的路径改用 `resource_path(...)`，不再直接拼项目根。
-- 新增 `backend/paths.py`、`packaging/`、`scripts/build_exe.py`、`requirements-build.txt`；`.gitignore` 增加 `build/`、`release/`。
+- 新增 `backend/paths.py`、`exe_packaging/`、`scripts/build_exe.py`、`requirements-build.txt`；`.gitignore` 增加 `build/`、`release/`。
 
 ## Review Focus
 

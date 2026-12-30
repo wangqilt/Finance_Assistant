@@ -103,7 +103,7 @@ Finance_Assistant/
 │  ├─ inbox/               # 手机上传的收件箱条目（JSON）
 │  ├─ sessions/            # 每个会话一个目录
 │  └─ eval/                # 评测集 cases/ 与 reports/
-├─ packaging/
+├─ exe_packaging/
 │  ├─ entry.py             # 冻结入口（端口探测、自动开浏览器、启动 uvicorn）
 │  └─ FinanceAssistant.spec
 ├─ scripts/

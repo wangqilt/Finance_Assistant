@@ -99,7 +99,7 @@ release/FinanceAssistant/            # 整个目录可压缩分发
 
 ### 7.3 入口与启动行为
 
-- 新增 `packaging/entry.py`：
+- 新增 `exe_packaging/entry.py`：
   - `find_free_port(host: str, preferred: int, attempts: int = 11) -> int | None`：在 `preferred..preferred+attempts-1` 依次尝试 bind；成功返回端口，全失败返回 `None`。
   - `browser_url(port: int) -> str`：始终 `http://127.0.0.1:<port>`（即使服务绑定 `0.0.0.0`）。
   - `should_open_browser(no_browser: bool, frozen: bool) -> bool`：frozen 且未传 `--no-browser` 且环境变量 `FINANCE_ASSISTANT_NO_BROWSER` 未设置时自动开浏览器；开发运行不自动弹。
@@ -113,17 +113,17 @@ release/FinanceAssistant/            # 整个目录可压缩分发
 ### 7.4 PyInstaller 配置与构建脚本
 
 - `requirements-build.txt`：`-r requirements.txt` + `pyinstaller>=6`（仅构建机需要）。
-- `packaging/FinanceAssistant.spec`：
-  - 入口 `packaging/entry.py`，`pathex` 指向项目根。
+- `exe_packaging/FinanceAssistant.spec`：
+  - 入口 `exe_packaging/entry.py`，`pathex` 指向项目根。
   - `datas` 包含：`frontend/dist` → `frontend/dist`、`backend/static` → `backend/static`、`config/config.toml`、`config/column_mapping.yaml`、`config/secrets.env.example` → `config`。
   - `collect_all("rapidocr_onnxruntime")` 收集模型/配置/子模块；`collect_dynamic_libs("onnxruntime")` 收集 DLL；`hiddenimports` 至少包含 `uvicorn` 子模块（`collect_submodules("uvicorn")`）以及运行时报缺失时补充的模块。
   - `console=True`、`upx=False`、`name="FinanceAssistant"`。
   - 通过环境变量 `FINANCE_ONE_FILE=1` 切换 onefile 构建分支；默认 onedir（`EXE(exclude_binaries=True) + COLLECT`）。
 - `scripts/build_exe.py`（`python -m scripts.build_exe [--onefile]`）：
   - `missing_prereqs(root: Path) -> list[str]`：检查 `frontend/dist/index.html`、`backend/static/m.html`、`config/config.toml`、`config/column_mapping.yaml`、`config/secrets.env.example` 是否存在，返回可读缺失项；缺失则打印并返回 1。
-  - 构建：调用 `sys.executable -m PyInstaller --noconfirm --clean --distpath release --workpath build packaging/FinanceAssistant.spec`；`--onefile` 时传 `FINANCE_ONE_FILE=1`。
+  - 构建：调用 `sys.executable -m PyInstaller --noconfirm --clean --distpath release --workpath build exe_packaging/FinanceAssistant.spec`；`--onefile` 时传 `FINANCE_ONE_FILE=1`。
   - 完成打印输出路径（onedir：`release/FinanceAssistant/FinanceAssistant.exe`；onefile：`release/FinanceAssistant.exe`）。
-- `.gitignore` 增加 `build/`、`release/`（`packaging/FinanceAssistant.spec` 与 `requirements-build.txt` 进 git）。
+- `.gitignore` 增加 `build/`、`release/`（`exe_packaging/FinanceAssistant.spec` 与 `requirements-build.txt` 进 git）。
 
 ### 7.5 运行期与安全边界
 
@@ -136,7 +136,7 @@ release/FinanceAssistant/            # 整个目录可压缩分发
 ### 7.6 与现有设计/计划的关系
 
 - 依赖基础计划 Task 1–16（配置、主程序、静态托管、前端构建）与手机上传计划（`m.html`、路由、端口配置）。
-- 打包计划会修改基础 Task 1 的 `load_settings` 默认根、`main.py` 的静态资源路径与 `.gitignore`，新增 `backend/paths.py`、`packaging/`、`scripts/build_exe.py`。
+- 打包计划会修改基础 Task 1 的 `load_settings` 默认根、`main.py` 的静态资源路径与 `.gitignore`，新增 `backend/paths.py`、`exe_packaging/`、`scripts/build_exe.py`。
 - 不改数据库/数据结构；现有 pytest 全部继续通过，新增路径与构建前置检查单测。
 
 ## 8. 验收标准

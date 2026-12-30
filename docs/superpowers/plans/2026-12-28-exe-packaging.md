@@ -4,7 +4,7 @@
 
 **Goal:** 在已完成基础应用与手机上传增补后，把应用打包为不依赖目标机器 Python/Node 的 Windows 便携交付物（PyInstaller onedir 主交付，onefile 可选），配置/密钥/数据/台账全部外置，并完成干净环境验收。
 
-**Architecture:** 新增 `backend/paths.py` 区分只读资源根（frozen 时 `_MEIPASS`，开发时项目根）与可写应用根（`FINANCE_ASSISTANT_HOME` 或 exe 同级目录），首次运行复制缺失的默认配置模板并创建 `data/`；新增 `packaging/entry.py` 作为冻结入口（端口探测、自动开浏览器、启动 uvicorn）；用 `packaging/FinanceAssistant.spec` + `scripts/build_exe.py` 收集前端构建产物、手机页、RapidOCR 模型/onnxruntime DLL 并输出 `release/FinanceAssistant/`；最终在无 Python/Node 的 Windows 环境验收。
+**Architecture:** 新增 `backend/paths.py` 区分只读资源根（frozen 时 `_MEIPASS`，开发时项目根）与可写应用根（`FINANCE_ASSISTANT_HOME` 或 exe 同级目录），首次运行复制缺失的默认配置模板并创建 `data/`；新增 `exe_packaging/entry.py` 作为冻结入口（端口探测、自动开浏览器、启动 uvicorn）；用 `exe_packaging/FinanceAssistant.spec` + `scripts/build_exe.py` 收集前端构建产物、手机页、RapidOCR 模型/onnxruntime DLL 并输出 `release/FinanceAssistant/`；最终在无 Python/Node 的 Windows 环境验收。
 
 **Tech Stack:** Python 3.11+、FastAPI + uvicorn、PyInstaller 6+（onedir，可选 onefile）、RapidOCR (onnxruntime)、Vue 3 + Vite（仅构建期需要 Node）、pytest。
 
@@ -23,7 +23,7 @@
 - 端口默认 8000，占用时在 8000–8010 找空闲端口，实际端口用于浏览器 URL 与手机二维码/链接。
 - frozen 模式自动打开 `http://127.0.0.1:<port>`；`--no-browser` 与 `FINANCE_ASSISTANT_NO_BROWSER=1` 可关闭；开发入口 `python -m backend.main` 行为不变。
 - 手机上传的局域网中间件、token、Host/CSRF 校验、确认闸门、审计/备份/隐私模式保持原样。
-- `build/`、`release/` 加入 `.gitignore`；`packaging/FinanceAssistant.spec`、`requirements-build.txt` 进 git。
+- `build/`、`release/` 加入 `.gitignore`；`exe_packaging/FinanceAssistant.spec`、`requirements-build.txt` 进 git。
 - 源码运行与现有 pytest 全部继续通过。
 
 ## Review Focus
@@ -133,7 +133,7 @@ git commit -m "feat: 运行期资源/数据路径抽象与首次运行初始化"
 ### Task 2: 冻结入口与启动行为
 
 **Files:**
-- Create: `packaging/__init__.py`, `packaging/entry.py`
+- Create: `exe_packaging/__init__.py`, `exe_packaging/entry.py`
 - Test: `tests/test_entry.py`
 
 **Interfaces:**
@@ -171,39 +171,39 @@ def test_browser_url_and_should_open_browser(monkeypatch):
 
 def test_open_browser_when_ready_calls_webbrowser(monkeypatch):
     seen = []
-    monkeypatch.setattr("packaging.entry.webbrowser.open", lambda url: seen.append(url))
+    monkeypatch.setattr("exe_packaging.entry.webbrowser.open", lambda url: seen.append(url))
     timer = open_browser_when_ready("http://127.0.0.1:8123", delay=0.01)
     timer.join(timeout=1)
     assert seen == ["http://127.0.0.1:8123"]
 
 def test_main_uses_free_port_and_opens_browser(monkeypatch, tmp_path):
-    monkeypatch.setattr("packaging.entry.get_app_root", lambda: tmp_path)
-    monkeypatch.setattr("packaging.entry.ensure_user_layout", lambda root: None)
+    monkeypatch.setattr("exe_packaging.entry.get_app_root", lambda: tmp_path)
+    monkeypatch.setattr("exe_packaging.entry.ensure_user_layout", lambda root: None)
     class S:
         mobile_enabled = True; mobile_host = "0.0.0.0"; mobile_port = 8000
         def model_copy(self, *, update):
             self.mobile_port = update["mobile_port"]; return self
     settings = S()
     captured = {}
-    monkeypatch.setattr("packaging.entry.load_settings", lambda root: settings)
-    monkeypatch.setattr("packaging.entry.find_free_port", lambda host, port: 8123)
-    monkeypatch.setattr("packaging.entry.create_app", lambda s: captured.setdefault("app", object()))
-    monkeypatch.setattr("packaging.entry.should_open_browser", lambda *a, **k: True)
-    monkeypatch.setattr("packaging.entry.open_browser_when_ready", lambda url: captured.setdefault("url", url))
-    monkeypatch.setattr("packaging.entry.uvicorn.run", lambda app, host, port, log_level="info": captured.update(host=host, port=port))
+    monkeypatch.setattr("exe_packaging.entry.load_settings", lambda root: settings)
+    monkeypatch.setattr("exe_packaging.entry.find_free_port", lambda host, port: 8123)
+    monkeypatch.setattr("exe_packaging.entry.create_app", lambda s: captured.setdefault("app", object()))
+    monkeypatch.setattr("exe_packaging.entry.should_open_browser", lambda *a, **k: True)
+    monkeypatch.setattr("exe_packaging.entry.open_browser_when_ready", lambda url: captured.setdefault("url", url))
+    monkeypatch.setattr("exe_packaging.entry.uvicorn.run", lambda app, host, port, log_level="info": captured.update(host=host, port=port))
     assert main([]) == 0
     assert captured["url"] == "http://127.0.0.1:8123"
     assert captured["host"] == "0.0.0.0" and captured["port"] == 8123
     assert settings.mobile_port == 8123
 
 def test_main_returns_1_when_no_port(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr("packaging.entry.get_app_root", lambda: tmp_path)
-    monkeypatch.setattr("packaging.entry.ensure_user_layout", lambda root: None)
+    monkeypatch.setattr("exe_packaging.entry.get_app_root", lambda: tmp_path)
+    monkeypatch.setattr("exe_packaging.entry.ensure_user_layout", lambda root: None)
     class S:
         mobile_enabled = False; mobile_host = "127.0.0.1"; mobile_port = 8000
         def model_copy(self, *, update): return self
-    monkeypatch.setattr("packaging.entry.load_settings", lambda root: S())
-    monkeypatch.setattr("packaging.entry.find_free_port", lambda host, port: None)
+    monkeypatch.setattr("exe_packaging.entry.load_settings", lambda root: S())
+    monkeypatch.setattr("exe_packaging.entry.find_free_port", lambda host, port: None)
     assert main([]) == 1
     assert "端口" in capsys.readouterr().err or "端口" in capsys.readouterr().out
 ```
@@ -211,9 +211,9 @@ def test_main_returns_1_when_no_port(monkeypatch, tmp_path, capsys):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `python -m pytest tests/test_entry.py -v`
-Expected: FAIL（`packaging.entry` 不存在）
+Expected: FAIL（`exe_packaging.entry` 不存在）
 
-- [ ] **Step 3: 实现 `packaging/entry.py`**
+- [ ] **Step 3: 实现 `exe_packaging/entry.py`**
 
 - `find_free_port`：对 `preferred .. preferred+attempts-1` 每个端口创建 `socket.socket(AF_INET, SOCK_STREAM)`，`bind((host, port))` 成功即关闭并返回；`OSError` 继续；全失败 `None`。
 - `browser_url`、`should_open_browser`、`open_browser_when_ready` 按 Interfaces；`should_open_browser` 还要检查环境变量 `FINANCE_ASSISTANT_NO_BROWSER`（非空视为关闭）。
@@ -228,7 +228,7 @@ Expected: PASS（5 passed）
 - [ ] **Step 5: 提交**
 
 ```bash
-git add packaging/__init__.py packaging/entry.py tests/test_entry.py
+git add exe_packaging/__init__.py exe_packaging/entry.py tests/test_entry.py
 git commit -m "feat: 冻结入口（空闲端口探测、自动开浏览器、启动 uvicorn）"
 ```
 
@@ -237,12 +237,12 @@ git commit -m "feat: 冻结入口（空闲端口探测、自动开浏览器、�
 ### Task 3: PyInstaller 配置与构建脚本
 
 **Files:**
-- Create: `requirements-build.txt`, `packaging/FinanceAssistant.spec`, `scripts/build_exe.py`
+- Create: `requirements-build.txt`, `exe_packaging/FinanceAssistant.spec`, `scripts/build_exe.py`
 - Modify: `.gitignore`
 - Test: `tests/test_build_exe.py`
 
 **Interfaces:**
-- Consumes: Task 1 `resource_path` 资源布局、Task 2 `packaging/entry.py`、基础计划的前端构建与模块。
+- Consumes: Task 1 `resource_path` 资源布局、Task 2 `exe_packaging/entry.py`、基础计划的前端构建与模块。
 - Produces:
   - `scripts/build_exe.py`: `missing_prereqs(root: Path) -> list[str]`、`build_command(python: str, spec: Path, distpath: Path, workpath: Path) -> list[str]`、`main(argv: list[str] | None = None) -> int`
   - 构建命令 `python -m scripts.build_exe [--onefile]`
@@ -290,7 +290,7 @@ pyinstaller>=6
   - `PREREQS` 列表对应 5 个文件（相对 root）；`missing_prereqs` 返回 `f"缺少 {rel}"` 列表。
   - `build_command` 返回 `[python, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", str(distpath), "--workpath", str(workpath), str(spec)]`。
   - `main(argv=None)`：`--onefile` 标志；root 为仓库根（`Path(__file__).resolve().parents[1]`）；缺失前置项打印到 stderr 返回 1；`env = os.environ.copy()`，若 onefile 设 `env["FINANCE_ONE_FILE"] = "1"`；`subprocess.run(cmd, cwd=root, env=env)`；返回码非 0 返回该码；成功打印 onedir `release/FinanceAssistant/FinanceAssistant.exe` 或 onefile `release/FinanceAssistant.exe`；返回 0。
-- `packaging/FinanceAssistant.spec`：
+- `exe_packaging/FinanceAssistant.spec`：
   - `ROOT = Path(SPECPATH).resolve().parents[1]`；`ONE_FILE = os.environ.get("FINANCE_ONE_FILE") == "1"`。
   - `datas`：`frontend/dist` → `frontend/dist`、`backend/static` → `backend/static`、`config/config.toml`/`config/column_mapping.yaml`/`config/secrets.env.example` → `config`；再 `extend(collect_all("rapidocr_onnxruntime"))` 的数据/二进制/隐藏导入；`binaries.extend(collect_dynamic_libs("onnxruntime"))`。
   - `hiddenimports` 加上 `collect_submodules("uvicorn")`。
@@ -325,7 +325,7 @@ Expected: `release/FinanceAssistant.exe` 生成（记录体积与启动耗时；
 - [ ] **Step 6: 提交**
 
 ```bash
-git add requirements-build.txt packaging/FinanceAssistant.spec scripts/build_exe.py tests/test_build_exe.py .gitignore
+git add requirements-build.txt exe_packaging/FinanceAssistant.spec scripts/build_exe.py tests/test_build_exe.py .gitignore
 git commit -m "build: PyInstaller onedir/onefile 打包配置与构建脚本"
 ```
 
