@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -40,8 +41,13 @@ class CachedOcrEngine:
     def __init__(self, engine: OcrEngine, cache_dir: Path):
         self.engine = engine
         self.cache_dir = Path(cache_dir)
+        self._lock = threading.Lock()
 
     def recognize(self, image_path: Path) -> list[str]:
+        with self._lock:
+            return self._recognize(image_path)
+
+    def _recognize(self, image_path: Path) -> list[str]:
         image_path = Path(image_path)
         cache_path = self.cache_dir / f"{image_path.stem}.txt"
         if cache_path.exists():

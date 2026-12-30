@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,6 +41,7 @@ class OpenAICompatProvider:
         self.model = model
         self.timeout = timeout
         self.http = http if http is not None else requests.Session()
+        self._lock = threading.Lock()
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None) -> ChatReply:
         payload: dict[str, Any] = {
@@ -55,12 +57,13 @@ class OpenAICompatProvider:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         try:
-            response = self.http.post(
-                f"{self.base_url}/chat/completions",
-                json=payload,
-                headers=headers,
-                timeout=self.timeout,
-            )
+            with self._lock:
+                response = self.http.post(
+                    f"{self.base_url}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                    timeout=self.timeout,
+                )
         except requests.RequestException as exc:
             raise ProviderError(f"请求模型服务失败: {exc}") from exc
 

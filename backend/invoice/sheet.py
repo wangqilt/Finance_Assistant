@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -12,6 +13,9 @@ from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string
 
 from backend.invoice.schema import InvoiceRecord
+
+
+_LEDGER_LOCK = threading.Lock()
 
 
 class LedgerError(Exception):
@@ -213,7 +217,7 @@ def find_existing(
     return found[1] if found is not None else None
 
 
-def append_record(
+def _append_record_locked(
     path: Path,
     mapping: dict[str, str],
     record: InvoiceRecord,
@@ -269,3 +273,14 @@ def append_record(
     new_row = ws.max_row
     wb.save(path)
     return AppendResult(status="written", row=new_row, message=f"已写入第 {new_row} 行")
+
+
+def append_record(
+    path: Path,
+    mapping: dict[str, str],
+    record: InvoiceRecord,
+    backup_dir: Path,
+    sheet_name: str = "",
+) -> AppendResult:
+    with _LEDGER_LOCK:
+        return _append_record_locked(path, mapping, record, backup_dir, sheet_name)
