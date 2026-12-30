@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import segno
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -15,8 +18,18 @@ from backend.agent.loop import AgentLoop
 from backend.agent.session import SessionStore
 from backend.agent.tools import ToolError
 from backend.config import ConfigError, Settings, load_settings, write_local_overrides
+from backend.inbox.store import InboxStore
+from backend.inbox.worker import InboxProcessor, InboxWorker
 from backend.invoice.ocr import CachedOcrEngine, OcrEngine, RapidOcrEngine
+from backend.invoice.sheet import find_existing, load_mapping
 from backend.invoice.tools import ToolContext, build_registry
+from backend.mobile import (
+    MobileAccess,
+    get_lan_candidates,
+    install_access_middleware,
+    require_mobile_token,
+    select_lan_ip,
+)
 from backend.providers.openai_compat import OpenAICompatProvider
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -93,6 +106,22 @@ def _build_provider(settings: Settings) -> OpenAICompatProvider:
     )
 
 
+def _read_upload(file: UploadFile) -> tuple[str, str, bytes]:
+    filename = file.filename or "upload"
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(status_code=400, detail=f"不支持的图片类型: {suffix or '(无后缀)'}")
+    content = file.file.read()
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="图片大小超过 20MB 限制")
+    return filename, suffix, content
+
+
+def _sheet_path(settings: Settings) -> Path:
+    path = Path(settings.sheet_path)
+    return path if path.is_absolute() else settings.root / path
+
+
 def _settings_payload(settings: Settings) -> dict[str, Any]:
     profile = settings.profile()
     return {
@@ -108,24 +137,61 @@ def _settings_payload(settings: Settings) -> dict[str, Any]:
     }
 
 
-def create_app(settings: Settings | None = None, provider: Any | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    provider: Any | None = None,
+    inbox_worker: Any | None = None,
+) -> FastAPI:
     settings = settings if settings is not None else load_settings()
     settings.check_privacy()
     provider = provider if provider is not None else _build_provider(settings)
 
     sessions = SessionStore(settings.sessions_dir)
     ocr = _LazyOcr(settings.uploads_dir.parent / "ocr_cache")
-    registry = build_registry(
-        ToolContext(settings=settings, provider=provider, ocr=ocr, sessions=sessions)
-    )
+    ctx = ToolContext(settings=settings, provider=provider, ocr=ocr, sessions=sessions)
+    registry = build_registry(ctx)
 
-    app = FastAPI(title="财务小助手")
+    inbox_store = InboxStore(settings.inbox_dir)
+    mapping = load_mapping(settings.root / "config" / "column_mapping.yaml")
+    sheet_path = _sheet_path(settings)
+
+    def duplicate_lookup(record):
+        return find_existing(
+            sheet_path,
+            mapping,
+            record.invoice_code,
+            record.invoice_number,
+            settings.sheet_name,
+        )
+
+    processor = InboxProcessor(provider, ocr, duplicate_lookup)
+    worker = (
+        inbox_worker
+        if inbox_worker is not None
+        else InboxWorker(inbox_store, settings.uploads_dir, processor)
+    )
+    mobile = MobileAccess(settings.mobile_port)
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        app_instance.state.inbox.reset_stale()
+        app_instance.state.inbox_worker.enqueue_pending()
+        app_instance.state.inbox_worker.start()
+        try:
+            yield
+        finally:
+            app_instance.state.inbox_worker.stop()
+
+    app = FastAPI(title="财务小助手", lifespan=lifespan)
     app.state.settings = settings
     app.state.provider = provider
     app.state.ocr = ocr
     app.state.sessions = sessions
     app.state.registry = registry
     app.state.pending = {}
+    app.state.inbox = inbox_store
+    app.state.inbox_worker = worker
+    app.state.mobile = mobile
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -169,13 +235,7 @@ def create_app(settings: Settings | None = None, provider: Any | None = None) ->
 
     @app.post("/api/uploads")
     def upload(file: UploadFile = File(...)) -> dict[str, str]:
-        filename = file.filename or "upload"
-        suffix = Path(filename).suffix.lower()
-        if suffix not in ALLOWED_SUFFIXES:
-            raise HTTPException(status_code=400, detail=f"不支持的图片类型: {suffix or '(无后缀)'}")
-        content = file.file.read()
-        if len(content) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="图片大小超过 20MB 限制")
+        filename, suffix, content = _read_upload(file)
         image_id = uuid.uuid4().hex
         uploads_dir = app.state.settings.uploads_dir
         uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -302,6 +362,68 @@ def create_app(settings: Settings | None = None, provider: Any | None = None) ->
         path = app.state.sessions.write_handoff(session_id, markdown)
         return {"markdown": markdown, "path": str(path)}
 
+    if settings.mobile_enabled:
+        install_access_middleware(app, mobile)
+
+        @app.get("/m")
+        def mobile_page() -> FileResponse:
+            return FileResponse(
+                Path(__file__).parent / "static" / "m.html",
+                media_type="text/html",
+            )
+
+        @app.get("/api/mobile/ping", dependencies=[Depends(require_mobile_token)])
+        def mobile_ping() -> dict[str, str]:
+            mobile.touch()
+            return {"status": "ok", "profile": app.state.settings.active_profile}
+
+        @app.post("/api/mobile/uploads", dependencies=[Depends(require_mobile_token)])
+        def mobile_upload(file: UploadFile = File(...)) -> dict[str, str]:
+            filename, suffix, content = _read_upload(file)
+            item_id = uuid.uuid4().hex
+            uploads_dir = app.state.settings.uploads_dir
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            (uploads_dir / f"{item_id}{suffix}").write_bytes(content)
+            app.state.inbox.create(item_id, filename)
+            app.state.inbox_worker.enqueue(item_id)
+            return {"item_id": item_id, "status": "uploaded"}
+
+        @app.get("/api/mobile/items/{item_id}", dependencies=[Depends(require_mobile_token)])
+        def mobile_item(item_id: str) -> dict[str, Any]:
+            try:
+                item = app.state.inbox.get(item_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
+            return {"id": item.id, "status": item.status, "error": item.error}
+
+        def _mobile_link_payload(ip: str | None) -> dict[str, Any]:
+            candidates = get_lan_candidates()
+            lan_ip = select_lan_ip(candidates, ip)
+            if not lan_ip:
+                raise HTTPException(status_code=503, detail="找不到可用的局域网 IPv4 地址，请检查网络连接")
+            return {
+                "url": mobile.build_url(lan_ip),
+                "lan_ip": lan_ip,
+                "port": mobile.port,
+                "candidates": candidates,
+                "last_mobile_seen_at": mobile.last_mobile_seen_at,
+            }
+
+        @app.get("/api/mobile/link")
+        def mobile_link(ip: str | None = None) -> dict[str, Any]:
+            return _mobile_link_payload(ip)
+
+        @app.get("/api/mobile/qr.svg")
+        def mobile_qr(ip: str | None = None) -> Response:
+            payload = _mobile_link_payload(ip)
+            svg = segno.make(payload["url"]).svg_inline()
+            return Response(content=svg, media_type="image/svg+xml")
+
+        @app.post("/api/mobile/token/rotate")
+        def mobile_rotate_token() -> dict[str, str]:
+            mobile.rotate()
+            return {"status": "ok"}
+
     dist_dir = Path(settings.root) / "frontend" / "dist"
     if (dist_dir / "index.html").exists():
         app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="ui")
@@ -310,4 +432,7 @@ def create_app(settings: Settings | None = None, provider: Any | None = None) ->
 
 
 if __name__ == "__main__":
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000)
+    current_settings = load_settings()
+    run_host = current_settings.mobile_host if current_settings.mobile_enabled else "127.0.0.1"
+    run_port = current_settings.mobile_port if current_settings.mobile_enabled else 8000
+    uvicorn.run(create_app(current_settings), host=run_host, port=run_port)

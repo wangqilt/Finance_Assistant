@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>财务小助手 · 手机上传</title>
+  <style>
+    body { margin: 0; padding: 16px; font-family: "Microsoft YaHei", sans-serif; background: #f5f6f8; color: #1f2933; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    #status { font-size: 13px; color: #64748b; margin-bottom: 16px; }
+    #status.error { color: #dc2626; }
+    .actions { display: flex; gap: 12px; margin-bottom: 16px; }
+    button { flex: 1; padding: 14px; border: none; border-radius: 8px; background: #2563eb; color: #fff; font-size: 16px; }
+    button.secondary { background: #e2e8f0; color: #1f2933; }
+    #error { color: #dc2626; font-size: 13px; margin-bottom: 12px; white-space: pre-wrap; }
+    ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+    li { background: #fff; border-radius: 8px; padding: 12px; border: 1px solid #e2e8f0; }
+    .name { font-size: 13px; color: #475569; word-break: break-all; }
+    .item-status { margin-top: 6px; font-size: 14px; }
+    .item-error { margin-top: 4px; font-size: 12px; color: #dc2626; white-space: pre-wrap; }
+    input[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <h1>财务小助手 · 手机上传</h1>
+  <div id="status">正在检查连接…</div>
+  <div class="actions">
+    <button id="cameraBtn" type="button">拍照</button>
+    <button id="galleryBtn" type="button" class="secondary">从相册选择</button>
+  </div>
+  <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden />
+  <input id="galleryInput" type="file" accept="image/*" hidden />
+  <div id="error"></div>
+  <ul id="items"></ul>
+  <script>
+    const token = new URLSearchParams(location.hash.slice(1)).get('token') || '';
+    const statusEl = document.getElementById('status');
+    const errorEl = document.getElementById('error');
+    const itemsEl = document.getElementById('items');
+    const cameraInput = document.getElementById('cameraInput');
+    const galleryInput = document.getElementById('galleryInput');
+    const allowedSuffixes = ['.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tif', '.tiff'];
+    const maxBytes = 20 * 1024 * 1024;
+    const statusLabels = {
+      uploaded: '已上传，等待处理',
+      processing: '识别中…',
+      pending_confirmation: '已识别，等待电脑确认',
+      failed: '识别失败',
+      confirmed: '已写入台账',
+      dismissed: '已忽略',
+    };
+    const entries = new Map();
+
+    function headers() {
+      return { 'X-Mobile-Token': token, 'X-Requested-With': 'finance-assistant' };
+    }
+
+    function setStatus(text, isError) {
+      statusEl.textContent = text;
+      statusEl.className = isError ? 'error' : '';
+    }
+
+    async function ping() {
+      if (!token) {
+        setStatus('请重新扫描电脑上的二维码', true);
+        return;
+      }
+      try {
+        const response = await fetch('/api/mobile/ping', { headers: headers() });
+        if (response.status === 401) {
+          setStatus('二维码已失效，请在电脑上刷新二维码后重新扫码', true);
+          return;
+        }
+        if (!response.ok) {
+          setStatus('连接失败：' + response.status, true);
+          return;
+        }
+        setStatus('已连接电脑，可以拍照上传');
+      } catch (err) {
+        setStatus('连不上电脑，请确认手机与电脑在同一 Wi-Fi、电脑应用已启动', true);
+      }
+    }
+
+    function addEntry(itemId, filename) {
+      const li = document.createElement('li');
+      li.innerHTML = '<div class="name"></div><div class="item-status"></div><div class="item-error"></div>';
+      li.querySelector('.name').textContent = filename;
+      itemsEl.prepend(li);
+      entries.set(itemId, {
+        li,
+        status: li.querySelector('.item-status'),
+        error: li.querySelector('.item-error'),
+      });
+      updateEntry(itemId, 'uploaded', null);
+    }
+
+    function updateEntry(itemId, status, error) {
+      const entry = entries.get(itemId);
+      if (!entry) return;
+      entry.status.textContent = statusLabels[status] || status;
+      entry.error.textContent = error || '';
+    }
+
+    async function poll(itemId) {
+      try {
+        const response = await fetch('/api/mobile/items/' + encodeURIComponent(itemId), { headers: headers() });
+        if (response.status === 401) {
+          setStatus('二维码已失效，请在电脑上刷新二维码后重新扫码', true);
+          return;
+        }
+        if (!response.ok) return;
+        const data = await response.json();
+        updateEntry(itemId, data.status, data.error);
+        if (data.status === 'uploaded' || data.status === 'processing') {
+          setTimeout(() => poll(itemId), 1500);
+        }
+      } catch (err) {
+        // 网络暂时不可达时保留当前状态，下次重试
+        setTimeout(() => poll(itemId), 1500);
+      }
+    }
+
+    async function upload(file) {
+      errorEl.textContent = '';
+      const name = file.name || 'image.jpg';
+      const dot = name.lastIndexOf('.');
+      const suffix = (dot >= 0 ? name.slice(dot) : '').toLowerCase();
+      if (!allowedSuffixes.includes(suffix)) {
+        errorEl.textContent = '不支持的图片格式（仅支持 jpg/jpeg/png/bmp/webp/tif/tiff）。iPhone 的 HEIC 请使用“拍照”按钮或导出为 JPEG。';
+        return;
+      }
+      if (file.size > maxBytes) {
+        errorEl.textContent = '图片超过 20MB 限制，请压缩或重新拍摄。';
+        return;
+      }
+      const form = new FormData();
+      form.append('file', file);
+      try {
+        const response = await fetch('/api/mobile/uploads', {
+          method: 'POST',
+          headers: headers(),
+          body: form,
+        });
+        if (response.status === 401) {
+          setStatus('二维码已失效，请在电脑上刷新二维码后重新扫码', true);
+          return;
+        }
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          errorEl.textContent = data.detail || ('上传失败：' + response.status);
+          return;
+        }
+        addEntry(data.item_id, name);
+        poll(data.item_id);
+      } catch (err) {
+        errorEl.textContent = '连不上电脑，请确认手机与电脑在同一 Wi-Fi、电脑应用已启动';
+      }
+    }
+
+    document.getElementById('cameraBtn').addEventListener('click', () => cameraInput.click());
+    document.getElementById('galleryBtn').addEventListener('click', () => galleryInput.click());
+    cameraInput.addEventListener('change', (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (file) upload(file);
+      event.target.value = '';
+    });
+    galleryInput.addEventListener('change', (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (file) upload(file);
+      event.target.value = '';
+    });
+
+    ping();
+  </script>
+</body>
+</html>

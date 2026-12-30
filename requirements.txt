@@ -5,4 +5,5 @@ requests
 python-multipart
 openpyxl
 rapidocr_onnxruntime
+segno
 pytest
