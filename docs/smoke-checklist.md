@@ -25,6 +25,24 @@
 8. [ ] 桌面会话/设置/图片接口用手机浏览器直接访问 IP → 403。
 9. [ ] 切换 `ollama` profile 后再传一张，记录小模型抽取/工具稳定性差异（如有）。
 
+## EXE 打包验证（待执行/待用户净机验收）
+
+自动化/构建检查（执行后勾选）：
+
+- [ ] `python -m pytest tests/test_build_exe.py tests/test_paths.py tests/test_entry.py -v` 通过
+- [ ] `python -m scripts.build_exe` 产出 `release/FinanceAssistant/FinanceAssistant.exe` 与 `_internal/`（含 `frontend/dist/index.html`、`backend/static/m.html`、RapidOCR 模型）
+- [ ] 可选：`python -m scripts.build_exe --onefile` 产出 `release/FinanceAssistant.exe`
+
+干净 Windows 环境（未安装 Python/Node）验收：
+
+1. [ ] 复制 `release/FinanceAssistant/`，双击 exe，控制台显示监听、浏览器自动打开。
+2. [ ] 首次运行在 exe 同级生成 `config/`（含默认模板）与 `data/` 子目录；修改 `config.toml` 后重启不被覆盖。
+3. [ ] 配置 `sheet.path`、`column_mapping.yaml`、`secrets.env` 后，拖拽发票 → 确认 → 台账新增一行、备份生成。
+4. [ ] 手机上传：二维码使用实际端口，同 Wi-Fi 扫码上传 → 桌面收件箱确认写入；防火墙允许 exe 后正常访问。
+5. [ ] 重启 EXE 后 `data/` 内容仍在；移动整个目录仍可启动；设置 `FINANCE_ASSISTANT_HOME` 后配置/数据落在该目录。
+6. [ ] `--onefile` 构建（如执行）通过 1–5，记录启动耗时与体积。
+7. [ ] 检查 `release/` 内没有 `secrets.env`、`*.xlsx`、`data/`、API Key；`pytest` 全绿且 `python -m backend.main` 仍可运行。
+
 ## 真实素材验收（待用户执行）
 
 准备：真实发票 ≥3 张、真实台账副本（`.xlsx`）、真实云端 API Key（如 DeepSeek）。

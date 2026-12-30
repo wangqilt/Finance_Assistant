@@ -92,6 +92,13 @@
 - **为什么选它**：局域网 HTTP 下无需 PWA/Service Worker（它们通常要求 HTTPS）；QR 链接直接可用，维护成本最低。
 - **不选什么**：不做原生 App（跨平台打包成本高）和后台自动同步（需系统权限与原生能力）；需要时再升级为 PWA/native。
 
+## 打包与发布（PyInstaller）
+
+- **解决了什么**：把 Python 解释器、FastAPI/uvicorn、openpyxl、RapidOCR/onnxruntime 模型与前端构建产物打包成不依赖目标机 Python/Node 的 Windows 便携程序。
+- **为什么选 PyInstaller onedir**：onedir 启动快、模型/DLL 收集直观、排错容易；onefile 作为可选（启动解压临时目录，稍慢、杀毒误报概率更高）。Nuitka 编译成 C 更快但构建链重，作为后续对照学习。
+- **关键概念**：`sys.frozen` / `sys._MEIPASS`（只读资源根）与可写应用根（`FINANCE_ASSISTANT_HOME` 或 exe 同级目录）分离；`collect_all("rapidocr_onnxruntime")`、`collect_dynamic_libs("onnxruntime")`、`collect_submodules("uvicorn")` 处理隐藏导入与数据；首次运行复制配置模板且不覆盖已有文件。
+- **不选什么**：不把配置/密钥/台账/数据打进分发包；不把本地目录命名成 `packaging`（会遮蔽 PyPI 的 `packaging` 库，本项目用 `exe_packaging/`）；不依赖构建机“恰好装了环境”来通过，必须在无 Python/Node 的干净 Windows 上验收。
+
 ## 后续可选
 
 - **SSE 流式**：改善长回答的等待体验；需要处理工具调用与断线。

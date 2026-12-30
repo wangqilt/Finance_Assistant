@@ -105,6 +105,31 @@ python -m scripts.run_eval --profiles deepseek,ollama
 - **审计被拦截**：台账含图表/宏/透视表/图片；另存纯数据副本后再写入。
 - **模板/配置缺失或损坏**：检查 `config/config.toml` 与 `config/column_mapping.yaml` 是否存在且字段名合法。
 
+## 打包为 Windows 便携 EXE
+
+前置：Windows 10/11 x64；构建机需要 Python 3.11+ 和 Node.js；目标电脑不需要 Python/Node。
+
+```bash
+.venv\Scripts\python -m pip install -r requirements-build.txt
+cd frontend
+npm install
+npm run build
+cd ..
+.venv\Scripts\python -m scripts.build_exe
+```
+
+产物：`release/FinanceAssistant/FinanceAssistant.exe`（PyInstaller onedir 便携目录；整个目录可直接压缩分发）。可选单文件构建：`python -m scripts.build_exe --onefile` → `release/FinanceAssistant.exe`（启动稍慢、体积更集中）。
+
+交付物布局：exe 同级的 `config/`（首次运行从内置模板复制 `config.toml`、`column_mapping.yaml`、`secrets.env.example`）与 `data/{uploads,inbox,sessions,backups,eval}`；只读资源（`frontend/dist`、`backend/static/m.html`、RapidOCR 模型、onnxruntime DLL、默认配置模板）在 `_internal/`。已存在的配置绝不会被覆盖。
+
+- 数据/配置重定向：设置环境变量 `FINANCE_ASSISTANT_HOME` 指向另一目录，首次运行会在该目录初始化 `config/` 与 `data/`。
+- 端口：默认 8000；被占用时在 8000–8010 自动选空闲端口，浏览器 URL 与手机二维码使用实际端口。`--no-browser` 或 `FINANCE_ASSISTANT_NO_BROWSER=1` 可关闭自动打开浏览器。
+- 防火墙：手机上传需要允许 `FinanceAssistant.exe` 通过 Windows 防火墙（同 Wi-Fi）。
+- 未签名 exe 可能触发 Windows SmartScreen 提示，需手动确认；正式分发可后续加代码签名/安装器。
+- 升级：替换 `FinanceAssistant.exe` 与 `_internal/`，保留外部的 `config/` 与 `data/`。
+- 分发包不包含 `config/secrets.env`、用户 `.xlsx`、`data/`、API Key；请勿手工放进发布目录。
+- 源码运行方式（`python -m backend.main`）保持不变；`scripts/inspect_sheet.py`、`scripts/run_eval.py` 仍从源码运行。
+
 ## 测试
 
 ```bash
