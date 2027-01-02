@@ -7,6 +7,7 @@
 - EXE 打包增补设计：`docs/superpowers/specs/2026-12-28-exe-packaging-design.md`
 - 技术学习笔记：`docs/learning-notes.md`
 - 验收清单：`docs/smoke-checklist.md`
+- [2027-01-02 修改说明：台账查重、确认恢复与升级注意事项](docs/changes-2027-01-02.md)
 
 ## 架构
 
@@ -26,38 +27,51 @@ FastAPI (backend/main.py)
 
 ## 启动步骤
 
-要求：Windows、Python 3.11+；构建前端需要 Node.js。
+要求：Windows、Python 3.11+；构建前端需要 Node.js。以下命令在仓库根目录的 PowerShell 中执行，不需要激活环境或修改系统执行策略。
 
-```bash
+```powershell
 python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m pytest -q
 
-cd frontend
-npm install
-npm run build
-cd ..
-
-.venv\Scripts\python -m backend.main
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
 ```
 
-浏览器打开 `http://127.0.0.1:8000`。
+已有 `.venv` 和 `frontend/dist` 时可跳过上述准备。在 VS Code 选择本项目的 `.venv\Scripts\python.exe`。测试不需要在线模型，实际启动前请先完成下方配置。
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.main
+```
+
+浏览器打开 `http://127.0.0.1:8000`。源码模式遵循 `[mobile] port`；关闭手机入口时也使用该端口，只监听 `127.0.0.1`。
 
 ## 首次配置四步
 
-1. 编辑 `config/config.toml` 的 `[sheet] path`，指向你已有的 `.xlsx` 台账。
-2. 运行审计：`python -m scripts.inspect_sheet`（或 `--path <台账路径>`），确认台账可写；若含图表/宏/透视表/图片，请先另存纯数据副本。
-3. 按台账表头填写 `config/column_mapping.yaml`（键是 13 个英文字段名，值是表头文本或列字母）；未映射字段不写入。
-4. 复制 `config/secrets.env.example` 为 `config/secrets.env`，填入当前 profile 的 API Key（也可以设置系统环境变量，环境变量优先）。
+1. 在 `config/config.local.toml` 的 `[sheet] path` 指向已有的 `.xlsx` **副本**。相对路径以应用根目录为准。`sheet_name` 为空时用第一个工作表，`header_row` 为从 1 开始的表头行号。
+2. 运行审计：`.\.venv\Scripts\python.exe -m scripts.inspect_sheet`（或 `--path <台账路径>`），检查工作簿结构；若含图表/宏/透视表/图片，请先另存纯数据副本。
+3. 按表头填写 `config/column_mapping.yaml`（键是 13 个英文字段名，值是表头文本或列字母）。至少映射 `invoice_number`。如需区分同号不同代码的票据，另映射 `invoice_code`。不要把两个字段映射到同一列。
+4. 默认 `deepseek` 需要相应的 API Key。可复制 `config/secrets.env.example` 为 `config/secrets.env` 填写，或使用环境变量（优先）。只用本地模型时，先启动本机 Ollama、准备好支持工具调用的模型，并在本地配置里选择 `ollama`，不需要云端密钥。
 
 机器相关设置（当前 profile、台账路径、存储目录、隐私模式）可写进 `config/config.local.toml`，它不进 git，并会按 key 覆盖 `config/config.toml`。
+
+## 确认与查重
+
+- 打开原会话可恢复未决卡片，页面刷新或正常重启不会自动写入。恢复的是已保存的预览，不包括浏览器里尚未提交的编辑。先确认或放弃再发新消息；同一轮多个写操作必须逐张确认。
+- 如果已经处理一张、执行后续工具时中断，重开会话后点击“继续上次中断的工具调用”。已记录的决定不会重放；后面的写操作仍需单独确认。异常断电后请先核对台账与备份，Excel 和会话文件不是同一事务。
+- 未映射发票代码时**仅按发票号码查重**，同号不同代码也会拦截并提示核对。映射代码列时按“代码＋号码”查重，空代码按空串处理。号码为空、日期或金额非法时先修改再确认。
+- 台账实际结果看页面的“台账结果”和 Excel，而非模型生成的文字。确认后即使后续模型回复失败，也不要重复写入。每次追加前生成独立备份，先保存到台账同目录临时文件，再替换原文件。请勿让多台电脑或多个应用进程同时写同一台账。
 
 ## 隐私模式
 
 `config/config.toml` 的 `[privacy] mode`：
 
-- `cloud_text`（默认）：云端模型只接收 OCR 文本，不发送图片。
+- `cloud_text`（默认）：不发送图片；模型请求可包含对话、OCR 文本、工具返回的台账摘要和交接内容。只希望留在本机时用 `local_only`。
 - `local_only`：只允许本地 profile（如 Ollama）；若选了云端 profile 会在启动/切换时报配置错误，不静默降级。
 - `cloud_image`：v1 未实现，会直接报配置错误。
+
+设置面板切换模型后，后续对话和手机收件箱的新抽取都使用新模型；已发出的请求不会改发。其它本地配置修改后请重启应用。
 
 ## 手机拍照上传（同一局域网）
 
@@ -92,11 +106,11 @@ cd ..
 
 ## 评测
 
-```bash
-python -m scripts.run_eval --profiles deepseek,ollama
+```powershell
+.\.venv\Scripts\python.exe -m scripts.run_eval --profiles deepseek,ollama
 ```
 
-输出字段准确率、整张完全一致率与 OCR 丢失次数，报告写入 `data/eval/reports/<profile>-<timestamp>.json`。
+输出字段准确率、整张完全一致率与 OCR 丢失次数，报告写入 `data/eval/reports/<profile>-<timestamp>.json`。运行前会检查每个 profile 的隐私模式与配置；`local_only` 时不能包含云端 profile。`gold.json` 可为 `{"a.jpg":{"invoice_number":"00123","total":"113.00"}}` 或 `image`、`expected` 组成的对象列表。空值不计分；每张图至少需要一项非空标注，不接受未知字段。OCR 命中是文本匹配提示，不代表字段识别必然正确。
 
 ## 常见错误
 
@@ -127,11 +141,14 @@ cd ..
 - 防火墙：手机上传需要允许 `FinanceAssistant.exe` 通过 Windows 防火墙（同 Wi-Fi）。
 - 未签名 exe 可能触发 Windows SmartScreen 提示，需手动确认；正式分发可后续加代码签名/安装器。
 - 升级：替换 `FinanceAssistant.exe` 与 `_internal/`，保留外部的 `config/` 与 `data/`。
+- 构建时若旧便携目录中含运行配置、台账、数据或其它额外文件，脚本会停止。请先备份并移走旧目录，避免 PyInstaller 覆盖它。
 - 分发包不包含 `config/secrets.env`、用户 `.xlsx`、`data/`、API Key；请勿手工放进发布目录。
 - 源码运行方式（`python -m backend.main`）保持不变；`scripts/inspect_sheet.py`、`scripts/run_eval.py` 仍从源码运行。
 
 ## 测试
 
-```bash
-python -m pytest -q
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
 ```
+
+普通测试使用临时台账和预设模型。未指定 `INVOICE_SAMPLE` 时跳过一项 OCR 集成测试；可在当前终端将它指向一张含“发票”字样的本地合成图片后复跑。该项只运行本地 RapidOCR。
