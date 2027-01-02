@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import ValidationError
-
 from backend.invoice.schema import FIELD_LABELS, InvoiceRecord
+from backend.providers.openai_compat import parse_model_object
 
 
 @dataclass
@@ -48,6 +46,8 @@ def extract_invoice(
     provider: Any,
     max_retries: int = 1,
 ) -> ExtractionResult:
+    if not ocr_text.strip():
+        return ExtractionResult(InvoiceRecord(), "未识别到发票字段：OCR 文本为空", "")
     messages: list[dict[str, Any]] = [
         {"role": "user", "content": build_extraction_prompt(ocr_text)}
     ]
@@ -58,12 +58,11 @@ def extract_invoice(
         reply = provider.chat(messages, tools=None)
         raw_text = reply.content or ""
         try:
-            data = json.loads(_strip_fences(raw_text))
-            if not isinstance(data, dict):
-                raise ValueError("返回的不是 JSON 对象")
-            record = InvoiceRecord(**data)
+            record = InvoiceRecord.model_validate(parse_model_object(_strip_fences(raw_text)))
+            if all(value is None or value == "" for value in record.model_dump().values()):
+                return ExtractionResult(record, "未识别到发票字段", raw_text)
             return ExtractionResult(record=record, error=None, raw_text=raw_text)
-        except (json.JSONDecodeError, ValidationError, ValueError, TypeError) as exc:
+        except ValueError as exc:
             last_error = str(exc)
             if attempt < max_retries:
                 messages.append({"role": "assistant", "content": raw_text})

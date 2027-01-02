@@ -35,3 +35,17 @@ def test_extract_prompt_contains_field_labels_and_no_invention_rule():
     prompt = build_extraction_prompt("发票代码 044001900111")
     assert "发票号码" in prompt and "不得编造" in prompt
     assert "发票代码 044001900111" in prompt
+
+
+def test_ambiguous_or_invalid_fields_trigger_repair():
+    for invalid in ('{"total":"12","total":"21"}', '{"total":"1,23"}', '{"issue_date":"2026-02-30"}'):
+        provider = ScriptedProvider([ChatReply(invalid), ChatReply(GOOD)])
+        result = extract_invoice("发票 12345678", provider)
+        assert provider.calls == 2 and result.record.total == Decimal("113.00")
+
+
+def test_blank_ocr_does_not_ask_model_to_invent_a_record():
+    provider = ScriptedProvider([ChatReply(GOOD)])
+    result = extract_invoice(" \n ", provider)
+    assert provider.calls == 0
+    assert result.error and result.record.invoice_number is None

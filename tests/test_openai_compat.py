@@ -76,3 +76,17 @@ def test_empty_api_key_sends_no_auth_header():
     http = DummyHttp(_text_reply("ok"))
     OpenAICompatProvider("http://localhost:11434/v1", "", "qwen", http=http).chat([{"role": "user", "content": "hi"}])
     assert "Authorization" not in http.last_headers
+
+
+@pytest.mark.parametrize("payload", [
+    {"choices": []},
+    {"choices": [{"message": {"content": None}}]},
+    {"choices": [{"message": {"tool_calls": [{"function": {"name": "find_invoice", "arguments": "{}"}}]}}]},
+    {"choices": [{"message": {"tool_calls": [
+        {"id": "c", "function": {"name": "x", "arguments": "{}"}},
+        {"id": "c", "function": {"name": "y", "arguments": "{}"}},
+    ]}}]},
+])
+def test_malformed_response_is_a_readable_provider_error(payload):
+    with pytest.raises(ProviderError, match="模型"):
+        OpenAICompatProvider("http://h/v1", "", "m", http=DummyHttp(payload)).chat([])

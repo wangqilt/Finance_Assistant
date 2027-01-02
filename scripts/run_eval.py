@@ -7,13 +7,14 @@ from datetime import datetime
 from pathlib import Path
 
 from backend.config import ConfigError, load_settings
-from backend.invoice.eval import format_report_markdown, run_eval
+from backend.invoice.eval import format_report_markdown, run_eval, validate_cases
 from backend.invoice.ocr import CachedOcrEngine, RapidOcrEngine
-from backend.providers.openai_compat import OpenAICompatProvider
+from backend.providers.openai_compat import OpenAICompatProvider, ProviderError
 
 
 def _load_cases(path: Path) -> list[dict]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8-sig")
+    data = json.loads(text)
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
@@ -34,27 +35,36 @@ def main(argv: list[str] | None = None) -> int:
     if not cases_path.exists():
         print(f"找不到评测集: {cases_path}")
         return 1
-    cases = _load_cases(cases_path)
+    profile_names = [name.strip() for name in args.profiles.split(",") if name.strip()]
+    if not profile_names:
+        print("至少需要一个评测 profile")
+        return 1
+    try:
+        cases = _load_cases(cases_path)
+        validate_cases(cases)
+        providers = {}
+        for name in profile_names:
+            selected = settings.model_copy(update={"active_profile": name})
+            selected.check_privacy()
+            profile = selected.profile()
+            providers[name] = OpenAICompatProvider(profile.base_url, selected.api_key(), profile.model)
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"无法开始评测：{exc}")
+        return 1
     images_dir = Path(args.images)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     profile_names = [name.strip() for name in args.profiles.split(",") if name.strip()]
-    ocr = CachedOcrEngine(RapidOcrEngine(), settings.root / "data" / "ocr_cache")
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ocr = CachedOcrEngine(RapidOcrEngine(), settings.eval_dir / "ocr_cache")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
-    for name in profile_names:
-        profile = settings.profiles.get(name)
-        if profile is None:
-            print(f"未知 profile: {name}")
-            return 1
+    for name, provider in providers.items():
         try:
-            api_key = settings.model_copy(update={"active_profile": name}).api_key()
-        except ConfigError as exc:
-            print(f"profile {name} 无法读取 API Key: {exc}")
+            report = run_eval(cases, provider, ocr, images_dir)
+        except (OSError, ValueError, ProviderError) as exc:
+            print(f"profile {name} 评测失败：{exc}")
             return 1
-        provider = OpenAICompatProvider(profile.base_url, api_key, profile.model)
-        report = run_eval(cases, provider, ocr, images_dir)
         report.profile = name
         out_path = out_dir / f"{name}-{stamp}.json"
         out_path.write_text(

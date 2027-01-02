@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import threading
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 
 class OcrEngine(Protocol):
@@ -21,20 +22,8 @@ class RapidOcrEngine:
         if not result:
             return []
 
-        entries: list[tuple[float, float, str]] = []
-        for item in result:
-            box, text, _score = item[0], item[1], item[2]
-            if not box:
-                continue
-            try:
-                x = float(box[0][0])
-                y = float(box[0][1])
-            except (TypeError, ValueError, IndexError):
-                x = y = 0.0
-            entries.append((y, x, str(text)))
-
-        entries.sort(key=lambda entry: (entry[0], entry[1]))
-        return [entry[2] for entry in entries]
+        # RapidOCR 已按阅读顺序排好同行文本，按左上角 y 再排序会把值放到字段名前。
+        return [str(item[1]) for item in result if item[0] is not None]
 
 
 class CachedOcrEngine:
@@ -50,7 +39,10 @@ class CachedOcrEngine:
     def _recognize(self, image_path: Path) -> list[str]:
         image_path = Path(image_path)
         cache_path = self.cache_dir / f"{image_path.stem}.txt"
-        if cache_path.exists():
+        digest_path = cache_path.with_suffix(".sha256")
+        with image_path.open("rb") as image:
+            digest = hashlib.file_digest(image, "sha256").hexdigest()
+        if cache_path.is_file() and digest_path.is_file() and digest_path.read_text(encoding="ascii") == digest:
             return cache_path.read_text(encoding="utf-8").splitlines()
 
         lines = list(self.engine.recognize(image_path))
@@ -58,5 +50,7 @@ class CachedOcrEngine:
         content = "\n".join(lines)
         if lines:
             content += "\n"
+        digest_path.unlink(missing_ok=True)
         cache_path.write_text(content, encoding="utf-8")
+        digest_path.write_text(digest, encoding="ascii")
         return lines

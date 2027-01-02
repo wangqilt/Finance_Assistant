@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +26,24 @@ class ProviderError(Exception):
     def __init__(self, message: str, status_code: int | None = None):
         super().__init__(message)
         self.status_code = status_code
+
+
+def parse_model_object(text: str) -> dict[str, Any]:
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"JSON 字段重复：{key}")
+            result[key] = value
+        return result
+
+    def invalid_number(value: str) -> None:
+        raise ValueError(f"JSON 数值无效：{value}")
+
+    data = json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_number)
+    if not isinstance(data, dict):
+        raise ValueError("必须是 JSON 对象")
+    return data
 
 
 class OpenAICompatProvider:
@@ -71,17 +90,33 @@ class OpenAICompatProvider:
             body = (response.text or "")[:300]
             raise ProviderError(f"{response.status_code}: {body}", status_code=response.status_code)
 
-        data = response.json()
-        message = data["choices"][0]["message"]
+        try:
+            data = response.json()
+            message = data["choices"][0]["message"]
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            raise ProviderError("模型响应不是有效的聊天结果，请检查模型配置") from exc
+        if not isinstance(message, dict):
+            raise ProviderError("模型响应中的 message 无效")
         content = message.get("content")
         tool_calls: list[ToolCall] = []
-        for item in message.get("tool_calls") or []:
-            function = item.get("function", {})
-            tool_calls.append(
-                ToolCall(
-                    id=item.get("id", ""),
-                    name=function.get("name", ""),
-                    arguments=function.get("arguments", ""),
-                )
-            )
+        calls = message.get("tool_calls")
+        if calls is not None and not isinstance(calls, list):
+            raise ProviderError("模型返回的 tool_calls 必须为列表")
+        ids: set[str] = set()
+        for item in calls or []:
+            if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
+                raise ProviderError("模型返回的工具调用格式错误")
+            call_id = item.get("id")
+            name = item["function"].get("name")
+            arguments = item["function"].get("arguments")
+            if not isinstance(call_id, str) or not call_id.strip() or call_id in ids:
+                raise ProviderError("模型工具调用 ID 缺失或重复")
+            if not isinstance(name, str) or not name.strip() or not isinstance(arguments, str):
+                raise ProviderError("模型工具调用缺少名称或参数字符串")
+            ids.add(call_id)
+            tool_calls.append(ToolCall(id=call_id, name=name, arguments=arguments))
+        if content is not None and not isinstance(content, str):
+            raise ProviderError("模型返回了不支持的消息类型")
+        if not tool_calls and not (content or "").strip():
+            raise ProviderError("模型未返回文本或工具调用")
         return ChatReply(content=content, tool_calls=tool_calls, raw=data)

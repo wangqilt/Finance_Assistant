@@ -48,35 +48,55 @@ def normalize_for_compare(value: Any) -> str:
     return text
 
 
+def _normalized_field(field: str, value: Any) -> str:
+    if field in AMOUNT_FIELDS:
+        amount = normalize_amount(value)
+        return f"{amount:.2f}" if amount is not None else ""
+    if field == "issue_date":
+        return normalize_date(value) or ""
+    return normalize_for_compare(value)
+
+
+def _labelled(value: Any) -> bool:
+    return value is not None and bool(str(value).strip())
+
+
 def compare_record(expected: dict[str, Any], actual: InvoiceRecord) -> dict[str, bool]:
     results: dict[str, bool] = {}
     for field, expected_value in expected.items():
-        if expected_value is None or expected_value == "":
+        if not _labelled(expected_value):
             continue
-        actual_value = getattr(actual, field, None)
-        expected_norm = normalize_for_compare(expected_value)
-        if field in AMOUNT_FIELDS:
-            amount = normalize_amount(actual_value)
-            actual_norm = f"{amount:.2f}" if amount is not None else normalize_for_compare(actual_value)
-        else:
-            actual_norm = normalize_for_compare(actual_value)
-        results[field] = expected_norm == actual_norm
+        label = _normalized_field(field, expected_value)
+        results[field] = bool(label) and label == _normalized_field(field, getattr(actual, field, None))
     return results
 
 
 def ocr_recall(ocr_text: str, expected: dict[str, Any]) -> dict[str, bool]:
-    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", ocr_text))
-    compact_no_currency = compact.replace(",", "").replace("¥", "").replace("￥", "")
+    text = unicodedata.normalize("NFKC", ocr_text)
+    compact = re.sub(r"\s+", "", text)
+    amount_text = re.sub(r"¥[ \t]*", "", text)
+    amounts = {
+        normalize_amount(value) for value in re.findall(
+            r"(?<![\d.,])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.])", amount_text
+        )
+    }
+    dates = {
+        normalize_date(value) for value in re.findall(
+            r"(?<!\d)(?:\d{4}[ \t]*[-/.年][ \t]*\d{1,2}[ \t]*[-/.月][ \t]*\d{1,2}日?|\d{8})(?!\d)", text
+        )
+    }
     results: dict[str, bool] = {}
     for field, expected_value in expected.items():
-        if expected_value is None or expected_value == "":
+        if not _labelled(expected_value):
             continue
         if field in AMOUNT_FIELDS:
             amount = normalize_amount(expected_value)
-            needle = f"{amount:.2f}" if amount is not None else normalize_for_compare(expected_value)
+            results[field] = amount is not None and amount in amounts
+        elif field == "issue_date":
+            date_value = normalize_date(expected_value)
+            results[field] = date_value is not None and date_value in dates
         else:
-            needle = normalize_for_compare(expected_value)
-        results[field] = needle in compact or needle in compact_no_currency
+            results[field] = re.sub(r"\s+", "", normalize_for_compare(expected_value)) in compact
     return results
 
 
@@ -89,7 +109,22 @@ class EvalReport:
     ocr_miss: dict[str, int]
 
 
+def validate_cases(cases: list[dict[str, Any]]) -> None:
+    if not cases:
+        raise ValueError("评测集没有标注样本")
+    for index, case in enumerate(cases, 1):
+        if not isinstance(case, dict) or not isinstance(case.get("image"), str) or not case["image"].strip():
+            raise ValueError(f"第 {index} 条标注缺少图片名称")
+        labels = case.get("expected")
+        if not isinstance(labels, dict) or not any(_labelled(v) for v in labels.values()):
+            raise ValueError(f"第 {index} 条标注至少需要一个非空字段")
+        for key, value in labels.items():
+            if key not in InvoiceRecord.model_fields or (_labelled(value) and not _normalized_field(key, value)):
+                raise ValueError(f"第 {index} 条标注字段或值无效：{key}")
+
+
 def run_eval(cases: list[dict[str, Any]], provider: Any, ocr: Any, image_dir: Path) -> EvalReport:
+    validate_cases(cases)
     image_dir = Path(image_dir)
     totals: dict[str, int] = {}
     correct: dict[str, int] = {}
@@ -102,7 +137,7 @@ def run_eval(cases: list[dict[str, Any]], provider: Any, ocr: Any, image_dir: Pa
         extraction = extract_invoice(ocr_text, provider)
         expected = case.get("expected", {})
         comparisons = compare_record(expected, extraction.record)
-        if all(comparisons.values()):
+        if comparisons and all(comparisons.values()):
             exact_count += 1
         for field, ok in comparisons.items():
             totals[field] = totals.get(field, 0) + 1
