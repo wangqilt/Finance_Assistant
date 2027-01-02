@@ -65,9 +65,15 @@ def main(argv: list[str] | None = None) -> int:
     spec = root / "exe_packaging" / "FinanceAssistant.spec"
     distpath = root / "release"
     workpath = root / "build"
+    portable = distpath / "FinanceAssistant"
+    # PyInstaller 的 --noconfirm 会先移除整个旧的 onedir 目录。
+    if not args.onefile and portable.is_dir() and any(
+        item.name not in {"FinanceAssistant.exe", "_internal"} for item in portable.iterdir()
+    ):
+        print(f"发布目录含运行配置、数据或其它文件，请先备份并移走旧目录：{portable}", file=sys.stderr)
+        return 1
     env = os.environ.copy()
-    if args.onefile:
-        env["FINANCE_ONE_FILE"] = "1"
+    env["FINANCE_ONE_FILE"] = "1" if args.onefile else "0"
 
     cmd = build_command(sys.executable, spec, distpath, workpath)
     completed = subprocess.run(cmd, cwd=root, env=env)

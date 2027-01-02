@@ -21,6 +21,19 @@ def test_find_free_port_returns_preferred_or_none_when_busy():
         s.close()
 
 
+def test_find_free_port_does_not_overflow_at_highest_port(monkeypatch):
+    class Busy:
+        def bind(self, address):
+            assert address[1] <= 65535
+            raise OSError("busy")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, "socket", lambda *args: Busy())
+    assert find_free_port("127.0.0.1", 65535) is None
+
+
 def test_browser_url_and_should_open_browser(monkeypatch):
     assert browser_url(8123) == "http://127.0.0.1:8123"
     monkeypatch.delenv("FINANCE_ASSISTANT_NO_BROWSER", raising=False)

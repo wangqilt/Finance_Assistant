@@ -7,3 +7,4 @@ openpyxl
 rapidocr_onnxruntime
 segno
 pytest
+httpx2>=2,<3

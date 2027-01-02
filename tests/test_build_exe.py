@@ -1,5 +1,8 @@
 import sys
 
+import pytest
+
+from scripts import build_exe
 from scripts.build_exe import build_command, missing_prereqs
 
 
@@ -35,3 +38,18 @@ def test_build_command_shape(tmp_path):
     assert "--distpath" in cmd and str(tmp_path / "release") in cmd
     assert "--workpath" in cmd and str(tmp_path / "build") in cmd
     assert str(tmp_path / "FinanceAssistant.spec") in cmd
+
+
+@pytest.mark.parametrize("entry", ["config", "data", "模拟台账.xlsx"])
+def test_build_refuses_to_replace_used_portable_directory(tmp_path, monkeypatch, capsys, entry):
+    monkeypatch.setattr(build_exe, "__file__", str(tmp_path / "scripts" / "build_exe.py"))
+    monkeypatch.setattr(build_exe, "missing_prereqs", lambda root: [])
+    monkeypatch.setattr(build_exe.subprocess, "run", lambda *a, **k: pytest.fail("不应覆盖使用中的发布目录"))
+    release = tmp_path / "release" / "FinanceAssistant"
+    release.mkdir(parents=True)
+    if entry.endswith(".xlsx"):
+        (release / entry).touch()
+    else:
+        (release / entry).mkdir()
+    assert build_exe.main([]) == 1
+    assert "备份" in capsys.readouterr().err

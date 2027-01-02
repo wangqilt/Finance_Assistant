@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from backend.paths import get_app_root
 
@@ -29,16 +31,20 @@ class Settings(BaseModel):
     privacy_mode: Literal["local_only", "cloud_text", "cloud_image"]
     sheet_path: str
     sheet_name: str
-    header_row: int
-    max_turns: int
+    header_row: int = Field(ge=1, le=1048576, strict=True)
+    max_turns: int = Field(ge=1, strict=True)
     sessions_dir: Path
     uploads_dir: Path
     backups_dir: Path
     eval_dir: Path
-    mobile_enabled: bool = False
+    mobile_enabled: StrictBool = False
     mobile_host: str = "127.0.0.1"
-    mobile_port: int = 8000
+    mobile_port: int = Field(default=8000, ge=1, le=65535, strict=True)
     inbox_dir: Path = Path("data/inbox")
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.root / self.sheet_path
 
     def profile(self) -> Profile:
         try:
@@ -99,8 +105,10 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def _read_toml(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    with path.open("rb") as handle:
-        return tomllib.load(handle)
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"无法读取配置 {path.name}：{exc}") from exc
 
 
 def _resolve_dir(root: Path, value: str) -> Path:
@@ -117,48 +125,43 @@ def load_settings(root: Path | None = None) -> Settings:
     local = _read_toml(root / "config" / "config.local.toml")
     merged = _deep_merge(base, local)
 
+    for section in ("active", "profiles", "privacy", "sheet", "agent", "storage", "mobile"):
+        if not isinstance(merged.get(section, {}), dict):
+            raise ConfigError(f"配置 [{section}] 必须是表")
     try:
-        active_profile = str(merged["active"]["profile"])
-        profiles = {
-            name: Profile(**data) for name, data in merged["profiles"].items()
-        }
-        privacy_mode = str(merged["privacy"]["mode"])
         sheet = merged.get("sheet", {})
         agent = merged.get("agent", {})
         storage = merged.get("storage", {})
         mobile_section = merged.get("mobile", {})
-    except (KeyError, TypeError) as exc:
-        raise ConfigError(f"配置缺少必需字段: {exc}") from exc
-
-    mobile_enabled = bool(mobile_section.get("enabled", False))
-    mobile_host = str(
-        mobile_section.get("host", "0.0.0.0" if mobile_enabled else "127.0.0.1")
-    )
-    mobile_port = int(mobile_section.get("port", 8000))
-
-    return Settings(
-        root=root,
-        active_profile=active_profile,
-        profiles=profiles,
-        privacy_mode=privacy_mode,
-        sheet_path=str(sheet.get("path", "")),
-        sheet_name=str(sheet.get("sheet_name", "")),
-        header_row=int(sheet.get("header_row", 1)),
-        max_turns=int(agent.get("max_turns", 8)),
-        sessions_dir=_resolve_dir(root, storage.get("sessions_dir", "data/sessions")),
-        uploads_dir=_resolve_dir(root, storage.get("uploads_dir", "data/uploads")),
-        backups_dir=_resolve_dir(root, storage.get("backups_dir", "data/backups")),
-        eval_dir=_resolve_dir(root, storage.get("eval_dir", "data/eval")),
-        mobile_enabled=mobile_enabled,
-        mobile_host=mobile_host,
-        mobile_port=mobile_port,
-        inbox_dir=_resolve_dir(root, storage.get("inbox_dir", "data/inbox")),
-    )
+        mobile_enabled = mobile_section.get("enabled", False)
+        return Settings(
+            root=root,
+            active_profile=merged["active"]["profile"],
+            profiles=merged["profiles"],
+            privacy_mode=merged["privacy"]["mode"],
+            sheet_path=sheet.get("path", ""),
+            sheet_name=sheet.get("sheet_name", ""),
+            header_row=sheet.get("header_row", 1),
+            max_turns=agent.get("max_turns", 8),
+            sessions_dir=_resolve_dir(root, storage.get("sessions_dir", "data/sessions")),
+            uploads_dir=_resolve_dir(root, storage.get("uploads_dir", "data/uploads")),
+            backups_dir=_resolve_dir(root, storage.get("backups_dir", "data/backups")),
+            eval_dir=_resolve_dir(root, storage.get("eval_dir", "data/eval")),
+            mobile_enabled=mobile_enabled,
+            mobile_host=mobile_section.get("host", "0.0.0.0" if mobile_enabled else "127.0.0.1"),
+            mobile_port=mobile_section.get("port", 8000),
+            inbox_dir=_resolve_dir(root, storage.get("inbox_dir", "data/inbox")),
+        )
+    except (KeyError, TypeError, ValidationError) as exc:
+        raise ConfigError(f"配置缺少必需字段或值无效: {exc}") from exc
 
 
 def _toml_string(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else _toml_string(key)
 
 
 def _toml_value(value: Any) -> str:
@@ -175,23 +178,21 @@ def _toml_value(value: Any) -> str:
     raise TypeError(f"无法写入 TOML 的值类型: {type(value).__name__}")
 
 
-def _dump_toml(data: dict[str, Any]) -> str:
+def _dump_toml(data: dict[str, Any], prefix: str = "") -> str:
     lines: list[str] = []
 
     for key, value in data.items():
         if not isinstance(value, dict):
-            lines.append(f"{key} = {_toml_value(value)}")
+            lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
 
     for section, values in data.items():
         if not isinstance(values, dict):
             continue
         if lines:
             lines.append("")
-        lines.append(f"[{section}]")
-        for key, value in values.items():
-            if isinstance(value, dict):
-                raise TypeError(f"不支持嵌套表: [{section}].{key}")
-            lines.append(f"{key} = {_toml_value(value)}")
+        name = prefix + _toml_key(section)
+        lines.append(f"[{name}]")
+        lines.append(_dump_toml(values, name + ".").rstrip())
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -202,11 +203,10 @@ def write_local_overrides(root: Path, patch: dict[str, Any]) -> None:
     config_dir.mkdir(parents=True, exist_ok=True)
     path = config_dir / "config.local.toml"
 
-    existing = _read_toml(path)
-    for section, values in patch.items():
-        if isinstance(values, dict) and isinstance(existing.get(section), dict):
-            existing[section] = _deep_merge(existing[section], values)
-        else:
-            existing[section] = copy.deepcopy(values)
-
-    path.write_text(_dump_toml(existing), encoding="utf-8")
+    existing = _deep_merge(_read_toml(path), patch)
+    temp = path.with_suffix(".toml.tmp")
+    try:
+        temp.write_text(_dump_toml(existing), encoding="utf-8")
+        temp.replace(path)
+    except (OSError, TypeError) as exc:
+        raise ConfigError(f"保存本地配置失败：{exc}") from exc

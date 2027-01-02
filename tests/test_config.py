@@ -101,3 +101,22 @@ def test_write_local_overrides_merges_existing_keys(tmp_path):
     write_local_overrides(tmp_path, {"sheet": {"path": "D:/x.xlsx"}})
     text = (tmp_path / "config/config.local.toml").read_text(encoding="utf-8")
     assert "[active]" in text and "[sheet]" in text
+
+
+def test_switch_preserves_custom_local_model(tmp_path):
+    _write_minimal_config(tmp_path)
+    (tmp_path / "config/config.local.toml").write_text(
+        '[profiles.ollama]\nmodel = "my-local-model"\n', encoding="utf-8")
+    write_local_overrides(tmp_path, {"active": {"profile": "ollama"}})
+    assert load_settings(tmp_path).profile().model == "my-local-model"
+
+
+@pytest.mark.parametrize("override", [
+    "[sheet]\nheader_row = 0", "[mobile]\nport = 70000", "[agent]\nmax_turns = -1",
+    "[mobile]\nenabled = 'false'", "[active\nprofile = 'ollama'",
+])
+def test_invalid_local_settings_report_config_error(tmp_path, override):
+    _write_minimal_config(tmp_path)
+    (tmp_path / "config/config.local.toml").write_text(override, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_settings(tmp_path)

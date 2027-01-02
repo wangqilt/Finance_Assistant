@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         if not settings.sheet_path:
             print("请用 --path 指定台账文件，或在 config/config.toml 的 [sheet] path 配置台账路径")
             return 1
-        path = Path(settings.sheet_path)
+        path = settings.ledger_path
 
     if not path.exists():
         print(f"台账文件不存在: {path}", file=sys.stderr)

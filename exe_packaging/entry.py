@@ -16,7 +16,7 @@ from backend.config import load_settings
 
 
 def find_free_port(host: str, preferred: int, attempts: int = 11) -> int | None:
-    for port in range(preferred, preferred + attempts):
+    for port in range(preferred, min(65536, preferred + attempts)):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.bind((host, port))
@@ -68,7 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         host = settings.mobile_host if settings.mobile_enabled else "127.0.0.1"
         port = find_free_port(host, settings.mobile_port)
         if port is None:
-            print("没有可用端口（8000–8010），请关闭占用端口的程序后重试", file=sys.stderr)
+            last = min(settings.mobile_port + 10, 65535)
+            print(f"没有可用端口（{settings.mobile_port}–{last}），请关闭占用端口的程序后重试", file=sys.stderr)
             return 1
         settings = settings.model_copy(update={"mobile_port": port})
         app = create_app(settings)
