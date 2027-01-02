@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from pydantic import BaseModel, ValidationError
 
+from backend.providers.openai_compat import ToolCall, parse_model_object
+
 
 class ToolError(Exception):
     """工具调用错误：未知工具、参数非法或工具执行失败。"""
+
+
+@dataclass
+class ToolBatch:
+    remaining_calls: list[ToolCall]
+    turns_left: int
 
 
 @dataclass
@@ -18,6 +26,7 @@ class PendingAction:
     tool: str
     arguments: dict[str, Any]
     tool_call_id: str
+    continuation: ToolBatch = field(default_factory=lambda: ToolBatch([], 0))
 
 
 @dataclass
@@ -87,15 +96,12 @@ class ToolRegistry:
     def _parse_arguments(self, name: str, arguments: str | dict[str, Any]) -> dict[str, Any]:
         if isinstance(arguments, str):
             try:
-                parsed = json.loads(arguments)
-            except json.JSONDecodeError as exc:
-                raise ToolError(f"{name}: 参数不是合法 JSON") from exc
-        else:
-            parsed = arguments
-
-        if not isinstance(parsed, dict):
+                return parse_model_object(arguments)
+            except ValueError as exc:
+                raise ToolError(f"{name}: 参数不是合法 JSON 对象：{exc}") from exc
+        if not isinstance(arguments, dict):
             raise ToolError(f"{name}: 参数必须是 JSON 对象")
-        return parsed
+        return arguments
 
     def _validate(self, spec: ToolSpec, data: dict[str, Any]) -> Any:
         if spec.args_model is None:

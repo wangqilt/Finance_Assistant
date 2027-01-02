@@ -1,3 +1,6 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
@@ -180,3 +183,35 @@ def test_image_endpoint_serves_upload_and_rejects_unknown(tmp_path):
     r = _local(app).get("/api/images/i1")
     assert r.status_code == 200 and r.content == b"img"
     assert _local(app).get("/api/images/nope").status_code == 404
+
+
+def test_concurrent_decisions_cannot_write_two_edits_of_one_item(tmp_path, monkeypatch):
+    app, _, ledger = _fixture(tmp_path)
+    _pending_item(app)
+    entered = threading.Event()
+    release = threading.Event()
+    execute = app.state.registry.execute_confirmed
+
+    def delayed(name, record):
+        if record["invoice_number"] == "first":
+            entered.set()
+            assert release.wait(5)
+        return execute(name, record)
+
+    def confirm(number):
+        return _local(app).post("/api/inbox/i1/confirm", json={"record": {"invoice_number": number}})
+
+    monkeypatch.setattr(app.state.registry, "execute_confirmed", delayed)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(confirm, "first")
+        assert entered.wait(5)
+        second = pool.submit(confirm, "second")
+        try:
+            second.result(timeout=0.5)
+        except TimeoutError:
+            pass  # 串行处理时，第二个决定要等第一个保存结果。
+        finally:
+            release.set()
+        assert first.result().status_code == 200
+        assert second.result().status_code == 409
+    assert load_workbook(ledger).active.max_row == 2

@@ -20,6 +20,7 @@ class InboxProcessResult:
     ocr_text: str | None = None
     error: str | None = None
     duplicate: dict[str, Any] | None = None
+    message: str | None = None
 
 
 class InboxProcessor:
@@ -42,23 +43,18 @@ class InboxProcessor:
                 ocr_text=ocr_text,
                 error=extraction.error,
             )
-        if all(value is None for value in extraction.record.model_dump().values()):
-            return InboxProcessResult(
-                status="failed",
-                ocr_text=ocr_text,
-                error="未识别到发票字段",
-            )
-
         duplicate: dict[str, Any] | None = None
+        message = None
         try:
             duplicate = self.duplicate_lookup(extraction.record)
-        except LedgerError:
-            duplicate = None
+        except LedgerError as exc:
+            message = f"暂时无法查重，确认时将重新检查：{exc}"
         return InboxProcessResult(
             status="pending_confirmation",
             record=extraction.record.model_dump(mode="json"),
             ocr_text=ocr_text,
             duplicate=duplicate,
+            message=message,
         )
 
 
@@ -125,6 +121,8 @@ class InboxWorker:
             item = self.store.get(item_id)
         except FileNotFoundError:
             return
+        if item.status != "uploaded":
+            return
         self.store.update(item_id, status="processing", error=None)
         matches = sorted(self.uploads_dir.glob(f"{item_id}.*"))
         if not matches:
@@ -142,4 +140,5 @@ class InboxWorker:
             ocr_text=result.ocr_text,
             error=result.error,
             duplicate=result.duplicate,
+            message=result.message,
         )

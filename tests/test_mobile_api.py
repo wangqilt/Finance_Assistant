@@ -179,3 +179,39 @@ def test_rotate_invalidates_old_token(tmp_path):
 def test_mobile_routes_absent_when_disabled(tmp_path):
     app, _ = _app(tmp_path, mobile_enabled=False)
     assert TestClient(app).get("/m").status_code == 404
+
+
+def test_disabling_mobile_does_not_start_old_uploads(tmp_path):
+    app, worker = _app(tmp_path, mobile_enabled=False)
+    with TestClient(app):
+        assert not worker.started
+
+
+def test_switch_changes_model_for_subsequent_inbox_jobs(tmp_path, monkeypatch):
+    original = ScriptedProvider([ChatReply('{"invoice_number":"old"}')])
+    local = ScriptedProvider([ChatReply('{"invoice_number":"new"}')])
+    settings = _settings(tmp_path, True)
+    app = create_app(settings, provider=original)
+    monkeypatch.setattr("backend.main._build_provider", lambda new_settings: local)
+    monkeypatch.setattr(app.state.ocr, "recognize", lambda path: ["模拟发票"])
+    response = _local_client(app).post("/api/settings/profile", json={"profile": "ollama"})
+    assert response.json()["profile"] == "ollama"
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    (settings.uploads_dir / "new.jpg").write_bytes(b"test")
+    app.state.inbox.create("new", "new.jpg")
+    app.state.inbox_worker.enqueue("new")
+    assert app.state.inbox_worker.process_once()
+    assert app.state.inbox.get("new").record["invoice_number"] == "new"
+    assert original.calls == 0
+
+
+def test_pairing_controls_are_desktop_only(tmp_path, monkeypatch):
+    app, _ = _app(tmp_path)
+    monkeypatch.setattr("backend.main.get_lan_candidates", lambda: ["10.0.0.5"])
+    lan = _lan_client(app)
+    assert lan.get("/api/mobile/link").status_code == 403
+    assert lan.get("/api/mobile/qr.svg").status_code == 403
+    assert lan.post("/api/mobile/token/rotate").status_code == 403
+    app.state.mobile.touch()
+    assert _local_client(app).post("/api/mobile/token/rotate").status_code == 200
+    assert app.state.mobile.last_mobile_seen_at is None

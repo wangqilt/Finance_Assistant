@@ -23,6 +23,7 @@ class MobileAccess:
 
     def rotate(self) -> str:
         self.token = secrets.token_urlsafe(24)
+        self.last_mobile_seen_at = None
         return self.token
 
     def verify(self, token: str | None) -> bool:
@@ -73,7 +74,7 @@ def host_header_allowed(host_header: str) -> bool:
 
 
 def lan_path_allowed(path: str) -> bool:
-    return path == "/m" or path.startswith("/api/mobile/")
+    return path in {"/m", "/api/mobile/ping", "/api/mobile/uploads"} or path.startswith("/api/mobile/items/")
 
 
 def install_access_middleware(app: FastAPI, access: MobileAccess) -> None:
@@ -89,7 +90,7 @@ def install_access_middleware(app: FastAPI, access: MobileAccess) -> None:
             if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
                 if request.headers.get(CSRF_HEADER) != CSRF_VALUE:
                     return JSONResponse({"detail": "缺少 CSRF 请求头"}, status_code=403)
-                origin = request.headers.get("origin")
+                origin = request.headers.get("origin") or request.headers.get("referer")
                 if origin:
                     hostname = urlparse(origin).hostname
                     if hostname not in {"localhost", "127.0.0.1"}:
@@ -141,7 +142,7 @@ def get_lan_candidates() -> list[str]:
             continue
         if not isinstance(address, ipaddress.IPv4Address):
             continue
-        if address.is_loopback or address.is_link_local:
+        if not address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified:
             continue
         if ip not in candidates:
             candidates.append(ip)

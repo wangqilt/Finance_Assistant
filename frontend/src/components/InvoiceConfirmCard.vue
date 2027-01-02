@@ -1,15 +1,15 @@
 <template>
   <section v-if="pending" class="confirm-card">
-    <h3>确认写入台账</h3>
+    <h3>{{ title }}</h3>
     <p v-if="message" class="warning">{{ message }}</p>
     <form @submit.prevent="submit">
       <label v-for="field in fields" :key="field" class="field">
         <span>{{ labels[field] }}（{{ field }}）</span>
-        <input v-model="form[field]" type="text" :placeholder="labels[field]" />
+        <input v-model="form[field]" type="text" :placeholder="labels[field]" :disabled="disabled" />
       </label>
       <div class="actions">
-        <button type="submit">确认写入</button>
-        <button type="button" class="secondary" @click="emit('reject')">放弃</button>
+        <button type="submit" :disabled="disabled">确认写入</button>
+        <button type="button" :disabled="disabled" class="secondary" @click="emit('reject')">放弃</button>
       </div>
     </form>
   </section>
@@ -38,6 +38,8 @@ const fields = Object.keys(labels)
 const props = defineProps({
   pending: { type: Object, default: null },
   message: { type: String, default: '' },
+  disabled: Boolean,
+  title: { type: String, default: '确认写入台账' },
 })
 const emit = defineEmits(['confirm', 'reject'])
 

@@ -1,7 +1,7 @@
 <template>
   <div
     class="drop-zone"
-    :class="{ dragging }"
+    :class="{ dragging, disabled }"
     @dragover.prevent="dragging = true"
     @dragleave.prevent="dragging = false"
     @drop.prevent="onDrop"
@@ -12,6 +12,8 @@
       type="file"
       accept="image/*"
       class="hidden-input"
+      :disabled="disabled"
+      @click.stop
       @change="onInputChange"
     />
     <p class="drop-title">拖拽发票图片到这里，或点击选择</p>
@@ -25,10 +27,11 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { onUnmounted, ref } from 'vue'
 import { uploadImage } from '../api.js'
 
-const emit = defineEmits(['uploaded'])
+const props = defineProps({ disabled: Boolean })
+const emit = defineEmits(['uploaded', 'uploading'])
 
 const dragging = ref(false)
 const uploading = ref(false)
@@ -38,7 +41,7 @@ const previewUrl = ref('')
 const fileInput = ref(null)
 
 function pickFile() {
-  fileInput.value?.click()
+  if (!props.disabled && !uploading.value) fileInput.value?.click()
 }
 
 function onInputChange(event) {
@@ -54,9 +57,10 @@ function onDrop(event) {
 
 async function handleFiles(files) {
   const file = files && files[0]
-  if (!file) return
+  if (!file || props.disabled || uploading.value) return
   error.value = ''
   uploading.value = true
+  emit('uploading', true)
   lastFilename.value = file.name
   try {
     const data = await uploadImage(file)
@@ -67,8 +71,13 @@ async function handleFiles(files) {
     error.value = err.message
   } finally {
     uploading.value = false
+    emit('uploading', false)
   }
 }
+
+onUnmounted(() => {
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value)
+})
 </script>
 
 <style scoped>
@@ -83,6 +92,10 @@ async function handleFiles(files) {
 .drop-zone.dragging {
   border-color: #2563eb;
   background: #eff6ff;
+}
+.drop-zone.disabled {
+  cursor: not-allowed;
+  opacity: 0.7;
 }
 .hidden-input {
   display: none;

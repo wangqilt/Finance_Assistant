@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -11,19 +12,19 @@ from typing import Any
 import segno
 import uvicorn
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from backend.agent.loop import AgentLoop
 from backend.agent.session import SessionStore
-from backend.agent.tools import ToolError
+from backend.agent.tools import PendingAction, ToolBatch, ToolError
 from backend.config import ConfigError, Settings, load_settings, write_local_overrides
 from backend.inbox.store import InboxStore
 from backend.inbox.worker import InboxProcessor, InboxWorker
 from backend.invoice.ocr import CachedOcrEngine, OcrEngine, RapidOcrEngine
 from backend.invoice.schema import InvoiceRecord
-from backend.invoice.sheet import find_existing, load_mapping
+from backend.invoice.sheet import LedgerError, find_existing, load_mapping
 from backend.invoice.tools import ToolContext, build_registry
 from backend.mobile import (
     MobileAccess,
@@ -33,7 +34,7 @@ from backend.mobile import (
     select_lan_ip,
 )
 from backend.paths import ensure_user_layout, get_app_root, resource_path
-from backend.providers.openai_compat import OpenAICompatProvider
+from backend.providers.openai_compat import OpenAICompatProvider, ProviderError
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 ALLOWED_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
@@ -43,10 +44,12 @@ class _LazyOcr:
     def __init__(self, cache_dir: Path):
         self.cache_dir = cache_dir
         self._engine: OcrEngine | None = None
+        self._init_lock = threading.Lock()
 
     def recognize(self, image_path: Path) -> list[str]:
-        if self._engine is None:
-            self._engine = CachedOcrEngine(RapidOcrEngine(), self.cache_dir)
+        with self._init_lock:
+            if self._engine is None:
+                self._engine = CachedOcrEngine(RapidOcrEngine(), self.cache_dir)
         return self._engine.recognize(image_path)
 
 
@@ -118,15 +121,12 @@ def _read_upload(file: UploadFile) -> tuple[str, str, bytes]:
     suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_SUFFIXES:
         raise HTTPException(status_code=400, detail=f"不支持的图片类型: {suffix or '(无后缀)'}")
-    content = file.file.read()
+    content = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=400, detail="图片文件为空")
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="图片大小超过 20MB 限制")
     return filename, suffix, content
-
-
-def _sheet_path(settings: Settings) -> Path:
-    path = Path(settings.sheet_path)
-    return path if path.is_absolute() else settings.root / path
 
 
 def _settings_payload(settings: Settings) -> dict[str, Any]:
@@ -143,6 +143,12 @@ def _settings_payload(settings: Settings) -> dict[str, Any]:
             for name, item in settings.profiles.items()
         ],
     }
+
+
+def _pending_payload(action: PendingAction | None) -> dict[str, Any] | None:
+    if action is None:
+        return None
+    return {"action_id": action.action_id, "tool": action.tool, "preview": action.arguments}
 
 
 def create_app(
@@ -164,7 +170,7 @@ def create_app(
 
     inbox_store = InboxStore(settings.inbox_dir)
     mapping = load_mapping(settings.root / "config" / "column_mapping.yaml")
-    sheet_path = _sheet_path(settings)
+    sheet_path = settings.ledger_path
 
     def duplicate_lookup(record):
         return find_existing(
@@ -173,6 +179,7 @@ def create_app(
             record.invoice_code,
             record.invoice_number,
             settings.sheet_name,
+            settings.header_row,
         )
 
     processor = InboxProcessor(provider, ocr, duplicate_lookup)
@@ -185,6 +192,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI):
+        if not app_instance.state.settings.mobile_enabled:
+            yield
+            return
         app_instance.state.inbox.reset_stale()
         app_instance.state.inbox_worker.enqueue_pending()
         app_instance.state.inbox_worker.start()
@@ -199,10 +209,15 @@ def create_app(
     app.state.ocr = ocr
     app.state.sessions = sessions
     app.state.registry = registry
-    app.state.pending = {}
+    dialog_lock = threading.Lock()
+    inbox_lock = threading.Lock()
     app.state.inbox = inbox_store
     app.state.inbox_worker = worker
     app.state.mobile = mobile
+
+    @app.exception_handler(ProviderError)
+    async def provider_error(request: Request, exc: ProviderError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=502)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -214,35 +229,22 @@ def create_app(
 
     @app.post("/api/settings/profile")
     def switch_profile(body: ProfileBody) -> dict[str, Any]:
-        current: Settings = app.state.settings
-        if body.profile not in current.profiles:
-            raise HTTPException(status_code=400, detail=f"未知 profile: {body.profile}")
+        with dialog_lock:
+            current: Settings = app.state.settings
+            new_settings = current.model_copy(update={"active_profile": body.profile})
+            try:
+                new_settings.check_privacy()
+                new_provider = _build_provider(new_settings)
+                new_registry = build_registry(ToolContext(new_settings, new_provider, ocr, sessions))
+                write_local_overrides(current.root, {"active": {"profile": body.profile}})
+            except (ConfigError, LedgerError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        local_path = current.root / "config" / "config.local.toml"
-        old_content = local_path.read_text(encoding="utf-8") if local_path.exists() else None
-        try:
-            write_local_overrides(current.root, {"active": {"profile": body.profile}})
-            new_settings = load_settings(current.root)
-            new_settings.check_privacy()
-            new_provider = _build_provider(new_settings)
-        except ConfigError as exc:
-            if old_content is None:
-                local_path.unlink(missing_ok=True)
-            else:
-                local_path.write_text(old_content, encoding="utf-8")
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        app.state.settings = new_settings
-        app.state.provider = new_provider
-        app.state.registry = build_registry(
-            ToolContext(
-                settings=new_settings,
-                provider=new_provider,
-                ocr=app.state.ocr,
-                sessions=app.state.sessions,
-            )
-        )
-        return _settings_payload(new_settings)
+            processor.provider = new_provider
+            app.state.provider = new_provider
+            app.state.registry = new_registry
+            app.state.settings = new_settings
+            return _settings_payload(new_settings)
 
     @app.post("/api/uploads")
     def upload(file: UploadFile = File(...)) -> dict[str, str]:
@@ -268,11 +270,12 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/messages")
     def get_messages(session_id: str) -> dict[str, Any]:
-        try:
-            messages = app.state.sessions.messages(session_id)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="会话不存在") from exc
-        return {"messages": messages}
+        with dialog_lock:
+            messages = _session_messages(session_id)
+            saved = sessions.pending(session_id)
+            if isinstance(saved, ToolBatch):
+                return {"messages": messages, "pending": None, "interrupted": True}
+            return {"messages": messages, "pending": _pending_payload(saved), "interrupted": False}
 
     def _session_messages(session_id: str) -> list[dict[str, Any]]:
         try:
@@ -280,57 +283,80 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="会话不存在") from exc
 
-    def _run_loop(session_id: str, messages: list[dict[str, Any]], before: int):
+    def _run_loop(
+        session_id: str, messages: list[dict[str, Any]], before: int, resume: ToolBatch | None = None
+    ) -> dict[str, Any]:
         current: Settings = app.state.settings
         loop = AgentLoop(
             app.state.provider,
             app.state.registry,
             max_turns=current.max_turns,
         )
-        outcome = loop.run(messages)
-        for entry in messages[before:]:
-            app.state.sessions.append(session_id, entry)
+        try:
+            outcome = loop.run(messages, resume=resume)
+        except ProviderError as exc:
+            if resume is None:
+                raise
+            # 决定已经落盘；后续模型失败不能让用户重复确认或误以为台账没写。
+            sessions.append_turn(session_id, messages[before:])
+            return {"content": None, "pending": None, "followup_error": str(exc)}
+        sessions.append_turn(session_id, messages[before:], outcome.pending)
         if outcome.pending is not None:
-            app.state.pending[outcome.pending.action_id] = outcome.pending
-        return outcome
+            loop.registry.take_pending(outcome.pending.action_id)
+        return {"content": outcome.content, "pending": _pending_payload(outcome.pending)}
 
     @app.post("/api/sessions/{session_id}/chat")
     def chat(session_id: str, body: ChatBody) -> dict[str, Any]:
-        messages = _session_messages(session_id)
-        before = len(messages)
-        content = body.text
-        if body.image_id:
-            content = f"（图片 image_id={body.image_id}）{content}"
-        messages.append({"role": "user", "content": content})
-        outcome = _run_loop(session_id, messages, before)
-        pending = outcome.pending
-        return {
-            "content": outcome.content,
-            "pending": (
-                {
-                    "action_id": pending.action_id,
-                    "tool": pending.tool,
-                    "preview": pending.arguments,
-                }
-                if pending is not None
-                else None
-            ),
-        }
+        with dialog_lock:
+            messages = _session_messages(session_id)
+            if sessions.pending(session_id) is not None:
+                raise HTTPException(status_code=409, detail="请先处理当前未完成的工具调用")
+            before = len(messages)
+            content = body.text
+            if body.image_id:
+                content = f"（图片 image_id={body.image_id}）{content}"
+            messages.append({"role": "user", "content": content})
+            return _run_loop(session_id, messages, before)
 
-    @app.post("/api/sessions/{session_id}/confirm")
-    def confirm(session_id: str, body: ConfirmBody) -> dict[str, Any]:
-        messages = _session_messages(session_id)
-        pending = app.state.pending.pop(body.action_id, None)
-        if pending is None:
-            raise HTTPException(status_code=404, detail="待确认动作不存在或已处理")
-        app.state.registry.take_pending(body.action_id)
+    @app.post("/api/sessions/{session_id}/resume")
+    def resume_session(session_id: str) -> dict[str, Any]:
+        with dialog_lock:
+            messages = _session_messages(session_id)
+            batch = sessions.pending(session_id)
+            if not isinstance(batch, ToolBatch):
+                raise HTTPException(status_code=409, detail="本会话没有中断的工具队列")
+            return _run_loop(session_id, messages, len(messages), resume=batch)
 
-        arguments = body.record if pending.tool == "append_invoice" else pending.arguments
+    def _write_invoice(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
-            result = app.state.registry.execute_confirmed(pending.tool, arguments)
-            result_content = result.content
+            validated = InvoiceRecord.model_validate(record).model_dump(mode="json")
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            result = app.state.registry.execute_confirmed("append_invoice", validated)
+            data = json.loads(result.content)
         except ToolError as exc:
-            result_content = str(exc)
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=409, detail="台账工具未返回有效的写入结果") from exc
+        if data.get("status") not in ("written", "duplicate"):
+            raise HTTPException(status_code=409, detail=data.get("error") or "写入失败")
+        return data, validated
+
+    def _resolve(session_id: str, action_id: str, record: dict[str, Any] | None) -> dict[str, Any]:
+        messages = _session_messages(session_id)
+        pending = sessions.pending(session_id)
+        if not isinstance(pending, PendingAction) or pending.action_id != action_id or pending.tool != "append_invoice":
+            raise HTTPException(status_code=404, detail="待确认动作不存在或已处理")
+
+        if record is None:
+            written = False
+            message = result_content = "用户已取消本次写入"
+        else:
+            data, _ = _write_invoice(record)
+            written = data["status"] == "written"
+            message = data["message"]
+            result_content = json.dumps(data, ensure_ascii=False)
 
         tool_message = {
             "role": "tool",
@@ -338,33 +364,21 @@ def create_app(
             "content": result_content,
         }
         messages.append(tool_message)
-        app.state.sessions.append(session_id, tool_message)
-        before = len(messages)
-        outcome = _run_loop(session_id, messages, before)
-        try:
-            written = json.loads(result_content).get("status") == "written"
-        except (json.JSONDecodeError, AttributeError):
-            written = False
-        return {"content": outcome.content or "", "written": written}
+        # 已决定的动作不能重放。即使下一次读工具中断，也要能找回未处理的队列。
+        batch = pending.continuation
+        sessions.append_turn(session_id, [tool_message], batch if batch.remaining_calls else None)
+        response = _run_loop(session_id, messages, len(messages), resume=batch)
+        return {**response, "written": written, "message": message}
+
+    @app.post("/api/sessions/{session_id}/confirm")
+    def confirm(session_id: str, body: ConfirmBody) -> dict[str, Any]:
+        with dialog_lock:
+            return _resolve(session_id, body.action_id, body.record)
 
     @app.post("/api/sessions/{session_id}/reject")
     def reject(session_id: str, body: RejectBody) -> dict[str, Any]:
-        messages = _session_messages(session_id)
-        pending = app.state.pending.pop(body.action_id, None)
-        if pending is None:
-            raise HTTPException(status_code=404, detail="待确认动作不存在或已处理")
-        app.state.registry.take_pending(body.action_id)
-
-        tool_message = {
-            "role": "tool",
-            "tool_call_id": pending.tool_call_id,
-            "content": "用户已取消本次写入",
-        }
-        messages.append(tool_message)
-        app.state.sessions.append(session_id, tool_message)
-        before = len(messages)
-        outcome = _run_loop(session_id, messages, before)
-        return {"content": outcome.content or ""}
+        with dialog_lock:
+            return _resolve(session_id, body.action_id, None)
 
     @app.post("/api/sessions/{session_id}/handoff")
     def handoff(session_id: str) -> dict[str, str]:
@@ -452,76 +466,42 @@ def create_app(
             raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
         return item.model_dump(mode="json")
 
-    @app.post("/api/inbox/{item_id}/confirm")
-    def confirm_inbox_item(item_id: str, body: InboxConfirmBody) -> dict[str, Any]:
+    def _require_inbox_status(item_id: str, expected: str) -> None:
         try:
-            item = app.state.inbox.get(item_id)
+            item = inbox_store.get(item_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
-        if item.status != "pending_confirmation":
-            raise HTTPException(status_code=409, detail=f"条目状态为 {item.status}，不能确认")
+        if item.status != expected:
+            raise HTTPException(status_code=409, detail=f"条目状态为 {item.status}，不能执行本次操作")
 
-        try:
-            validated = InvoiceRecord.model_validate(body.record)
-        except ValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        try:
-            result = app.state.registry.execute_confirmed(
-                "append_invoice", validated.model_dump(mode="json")
+    @app.post("/api/inbox/{item_id}/confirm")
+    def confirm_inbox_item(item_id: str, body: InboxConfirmBody) -> dict[str, Any]:
+        # 状态检查与更新要覆盖同一次决定，不能只依靠台账锁防止不同编辑值重复入账。
+        with inbox_lock:
+            _require_inbox_status(item_id, "pending_confirmation")
+            data, record_dict = _write_invoice(body.record)
+            if data["status"] == "duplicate":
+                inbox_store.update(item_id, message=data["message"])
+                return data
+            inbox_store.update(
+                item_id, status="confirmed", record=record_dict, written_row=data["row"],
+                message=data["message"], error=None,
             )
-            result_content = result.content
-        except ToolError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-        try:
-            data = json.loads(result_content)
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=409, detail=result_content) from exc
-
-        if "error" in data:
-            raise HTTPException(status_code=409, detail=str(data["error"]))
-
-        status = data.get("status")
-        row = data.get("row")
-        message = data.get("message", "")
-        record_dict = validated.model_dump(mode="json")
-        if status == "written":
-            app.state.inbox.update(
-                item_id,
-                status="confirmed",
-                record=record_dict,
-                written_row=row,
-                message=message,
-                error=None,
-            )
-            return {"status": "confirmed", "row": row, "message": message}
-        if status == "duplicate":
-            app.state.inbox.update(item_id, message=message)
-            return {"status": "duplicate", "row": row, "message": message}
-        raise HTTPException(status_code=409, detail=message or "写入失败")
+            return {**data, "status": "confirmed"}
 
     @app.post("/api/inbox/{item_id}/reject")
     def reject_inbox_item(item_id: str) -> dict[str, str]:
-        try:
-            item = app.state.inbox.get(item_id)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
-        if item.status != "pending_confirmation":
-            raise HTTPException(status_code=409, detail=f"条目状态为 {item.status}，不能放弃")
-        app.state.inbox.update(item_id, status="dismissed", message="用户已放弃", error=None)
+        with inbox_lock:
+            _require_inbox_status(item_id, "pending_confirmation")
+            inbox_store.update(item_id, status="dismissed", message="用户已放弃", error=None)
         return {"status": "dismissed"}
 
     @app.post("/api/inbox/{item_id}/retry")
     def retry_inbox_item(item_id: str) -> dict[str, str]:
-        try:
-            item = app.state.inbox.get(item_id)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="收件箱条目不存在") from exc
-        if item.status != "failed":
-            raise HTTPException(status_code=409, detail=f"条目状态为 {item.status}，不能重试")
-        app.state.inbox.update(item_id, status="uploaded", error=None, message=None)
-        app.state.inbox_worker.enqueue(item_id)
+        with inbox_lock:
+            _require_inbox_status(item_id, "failed")
+            inbox_store.update(item_id, status="uploaded", error=None, message=None)
+            app.state.inbox_worker.enqueue(item_id)
         return {"status": "uploaded"}
 
     @app.get("/api/images/{image_id}")
@@ -541,7 +521,7 @@ def create_app(
 
 
 if __name__ == "__main__":
-    current_settings = load_settings()
+    application = create_app()
+    current_settings = application.state.settings
     run_host = current_settings.mobile_host if current_settings.mobile_enabled else "127.0.0.1"
-    run_port = current_settings.mobile_port if current_settings.mobile_enabled else 8000
-    uvicorn.run(create_app(current_settings), host=run_host, port=run_port)
+    uvicorn.run(application, host=run_host, port=current_settings.mobile_port)

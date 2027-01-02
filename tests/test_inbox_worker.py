@@ -2,6 +2,7 @@ from pathlib import Path
 
 from backend.inbox.store import InboxStore
 from backend.inbox.worker import InboxProcessResult, InboxProcessor, InboxWorker
+from backend.invoice.sheet import LedgerError
 from backend.providers.openai_compat import ChatReply
 from conftest import FakeEngine, ScriptedProvider
 
@@ -63,3 +64,24 @@ def test_enqueue_pending_only_enqueues_uploaded(tmp_path):
     assert worker.enqueue_pending() == 1
     assert worker.process_once() is True
     assert worker.process_once() is False
+
+
+def test_requeued_job_cannot_reopen_a_finished_item(tmp_path):
+    store = InboxStore(tmp_path / "inbox")
+    store.create("done", "done.jpg")
+    store.update("done", status="confirmed", written_row=2)
+    worker = InboxWorker(store, tmp_path, lambda i, p: InboxProcessResult("failed"))
+    worker.enqueue("done")
+    worker.process_once()
+    assert store.get("done").status == "confirmed"
+
+
+def test_lookup_failure_is_distinct_from_not_duplicate(tmp_path):
+    def unavailable(record):
+        raise LedgerError("台账被占用")
+
+    provider = ScriptedProvider([ChatReply('{"invoice_number":"001"}')])
+    proc = InboxProcessor(provider, FakeEngine(), duplicate_lookup=unavailable)
+    result = proc(_item(tmp_path), Path("a.jpg"))
+    assert result.status == "pending_confirmation"
+    assert "台账被占用" in result.message and "查重" in result.message

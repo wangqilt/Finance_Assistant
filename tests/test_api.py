@@ -92,6 +92,12 @@ def test_upload_rejects_non_image_suffix(client):
     assert client.post("/api/uploads", files=files).status_code == 400
 
 
+def test_empty_image_is_rejected_before_saving(client, tmp_path):
+    response = client.post("/api/uploads", files={"file": ("empty.jpg", b"", "image/jpeg")})
+    assert response.status_code == 400
+    assert not list((tmp_path / "data/uploads").glob("*.jpg"))
+
+
 def test_create_and_list_sessions(client):
     sid = client.post("/api/sessions", json={"title": "12月发票"}).json()["session_id"]
     assert client.get("/api/sessions").json()["sessions"][0]["id"] == sid

@@ -64,3 +64,14 @@ def test_unknown_tool_raises():
     reg = ToolRegistry()
     with pytest.raises(ToolError, match="未知工具"):
         reg.execute("nope", "{}")
+
+
+def test_ambiguous_json_cannot_be_offered_for_confirmation():
+    reg = ToolRegistry()
+
+    @reg.register("write", "写入", EchoArgs, requires_confirmation=True)
+    def write(a):
+        return a.text
+
+    with pytest.raises(ToolError, match="重复"):
+        reg.execute("write", '{"text":"A","text":"B"}')

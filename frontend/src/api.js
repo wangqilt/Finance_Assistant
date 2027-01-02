@@ -21,14 +21,15 @@ async function request(path, options = {}) {
     return response.text()
   }
 
-  let data = {}
+  let data
   try {
     data = await response.json()
-  } catch {
-    data = {}
+  } catch (err) {
+    throw new Error(`服务未返回有效 JSON（${response.status}）`, { cause: err })
   }
   if (!response.ok) {
-    throw new Error(data.detail || `请求失败（${response.status}）`)
+    const detail = Array.isArray(data.detail) ? data.detail.map((item) => item.msg).join('；') : data.detail
+    throw new Error(detail || `请求失败（${response.status}）`)
   }
   return data
 }
@@ -81,6 +82,10 @@ export function rejectAction(sessionId, actionId) {
   return jsonRequest(`/api/sessions/${sessionId}/reject`, 'POST', {
     action_id: actionId,
   })
+}
+
+export function resumeSession(sessionId) {
+  return request(`/api/sessions/${sessionId}/resume`, { method: 'POST' })
 }
 
 export function generateHandoff(sessionId) {

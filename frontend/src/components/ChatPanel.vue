@@ -16,16 +16,16 @@
         </template>
         <template v-else-if="message.role === 'tool'">
           <details class="tool-result">
-            <summary>工具结果</summary>
+            <summary>{{ toolSummary(message.content) }}</summary>
             <pre>{{ String(message.content || '').slice(0, 200) }}</pre>
           </details>
         </template>
       </div>
     </div>
     <form class="composer" @submit.prevent="send">
-      <input v-model="text" placeholder="输入消息，例如：归档这张发票" />
-      <button type="submit">发送</button>
-      <button type="button" class="secondary" @click="emit('handoff')">生成交接</button>
+      <input v-model="text" :disabled="disabled" placeholder="输入消息，例如：归档这张发票" />
+      <button type="submit" :disabled="disabled">发送</button>
+      <button type="button" class="secondary" :disabled="disabled" @click="emit('handoff')">生成交接</button>
     </form>
   </section>
 </template>
@@ -33,7 +33,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 
-const props = defineProps({ messages: { type: Array, default: () => [] } })
+const props = defineProps({ messages: { type: Array, default: () => [] }, disabled: Boolean })
 const emit = defineEmits(['send', 'handoff'])
 const text = ref('')
 
@@ -41,9 +41,22 @@ const visibleMessages = computed(() =>
   props.messages.filter((message) => message.role !== 'system'),
 )
 
+function toolSummary(content) {
+  if (content === '用户已取消本次写入') return `台账结果：${content}`
+  if (typeof content !== 'string' || !content.startsWith('{')) return '工具结果'
+  try {
+    const result = JSON.parse(content)
+    if (result.status === 'written' || result.status === 'duplicate') return `台账结果：${result.message}`
+    return result.error ? `工具错误：${result.error}` : '工具结果'
+  } catch (err) {
+    if (err instanceof SyntaxError) return '工具结果（非标准 JSON）'
+    throw err
+  }
+}
+
 function send() {
   const value = text.value.trim()
-  if (!value) return
+  if (!value || props.disabled) return
   text.value = ''
   emit('send', value)
 }

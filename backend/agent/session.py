@@ -6,6 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter
+
+from backend.agent.tools import PendingAction, ToolBatch
+
+_PENDING = TypeAdapter(PendingAction | ToolBatch)
+
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -26,10 +32,12 @@ class SessionStore:
         return session_dir
 
     def _write_meta(self, session_dir: Path, meta: dict[str, Any]) -> None:
-        (session_dir / "meta.json").write_text(
+        temp = session_dir / "meta.json.tmp"
+        temp.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        temp.replace(session_dir / "meta.json")
 
     def _read_meta(self, session_dir: Path) -> dict[str, Any]:
         return json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
@@ -61,18 +69,34 @@ class SessionStore:
             return items
         for meta_path in self.root.glob("*/meta.json"):
             try:
-                items.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                item = json.loads(meta_path.read_text(encoding="utf-8"))
+                item.pop("pending", None)
+                items.append(item)
             except (OSError, json.JSONDecodeError):
                 continue
         items.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
         return items
 
     def append(self, session_id: str, entry: dict[str, Any]) -> None:
+        self.append_turn(session_id, [entry])
+
+    def pending(self, session_id: str) -> PendingAction | ToolBatch | None:
+        data = self._read_meta(self._require_session(session_id)).get("pending")
+        return _PENDING.validate_python(data) if data is not None else None
+
+    def append_turn(
+        self, session_id: str, entries: list[dict[str, Any]], pending: PendingAction | ToolBatch | None = None
+    ) -> None:
         session_dir = self._require_session(session_id)
         messages_path = session_dir / "messages.jsonl"
-        with messages_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         meta = self._read_meta(session_dir)
+        with messages_path.open("a", encoding="utf-8") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if pending is None:
+            meta.pop("pending", None)
+        else:
+            meta["pending"] = _PENDING.dump_python(pending, mode="json")
         meta["updated_at"] = _now()
         self._write_meta(session_dir, meta)
 

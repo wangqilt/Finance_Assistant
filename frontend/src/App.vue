@@ -10,12 +10,13 @@
 
     <main class="layout">
       <aside class="sidebar">
-        <button class="new-session" @click="createNewSession">+ 新建会话</button>
+        <button class="new-session" :disabled="locked" @click="createNewSession">+ 新建会话</button>
         <ul class="session-list">
           <li
             v-for="session in sessions"
             :key="session.id"
             :class="{ active: session.id === currentSessionId }"
+            :aria-disabled="locked"
             @click="selectSession(session.id)"
           >
             <div class="session-title">{{ session.title }}</div>
@@ -25,22 +26,32 @@
       </aside>
 
       <section class="center">
-        <ChatPanel :messages="messages" @send="onSend" @handoff="onHandoff" />
+        <ChatPanel
+          :key="currentSessionId"
+          :messages="messages"
+          :disabled="cannotSend"
+          @send="onSend"
+          @handoff="onHandoff"
+        />
         <pre v-if="handoff" class="handoff">{{ handoff }}</pre>
       </section>
 
       <aside class="right">
-        <DropZone @uploaded="onUploaded" />
+        <DropZone :key="previewKey" :disabled="cannotSend" @uploading="uploading = $event" @uploaded="onUploaded" />
+        <button v-if="interrupted" :disabled="locked" @click="resumeTools">继续上次中断的工具调用</button>
+        <p v-if="confirmMessage" class="result" role="status">{{ confirmMessage }}</p>
         <InvoiceConfirmCard
           :pending="pending"
-          :message="confirmMessage"
-          @confirm="onConfirm"
-          @reject="onReject"
+          :disabled="locked"
+          @confirm="resolveAction"
+          @reject="resolveAction(null)"
         />
-        <MobileUploadPanel v-if="settings?.mobile_enabled" @open-item="openInboxItem" />
+        <MobileUploadPanel v-if="settings?.mobile_enabled" ref="mobilePanel" @open-item="openInboxItem" />
         <InvoiceConfirmCard
           :pending="inboxTarget"
           :message="inboxMessage"
+          :disabled="inboxBusy"
+          title="确认手机发票"
           @confirm="confirmInbox"
           @reject="rejectInbox"
         />
@@ -51,7 +62,7 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import ChatPanel from './components/ChatPanel.vue'
 import DropZone from './components/DropZone.vue'
 import InvoiceConfirmCard from './components/InvoiceConfirmCard.vue'
@@ -68,6 +79,7 @@ import {
   listSessions,
   rejectAction,
   rejectInboxItem,
+  resumeSession,
   sendChat,
 } from './api.js'
 
@@ -77,6 +89,14 @@ const currentSessionId = ref(null)
 const messages = ref([])
 const pending = ref(null)
 const confirmMessage = ref('')
+const busy = ref(false)
+const uploading = ref(false)
+const locked = computed(() => busy.value || uploading.value)
+const interrupted = ref(false)
+const cannotSend = computed(() => locked.value || !!pending.value || interrupted.value)
+const previewKey = ref(0)
+const mobilePanel = ref(null)
+const inboxBusy = ref(false)
 const inboxTarget = ref(null)
 const inboxMessage = ref('')
 const handoff = ref('')
@@ -112,42 +132,66 @@ async function ensureSession() {
 }
 
 async function selectSession(sessionId) {
+  if (locked.value || currentSessionId.value === sessionId) return
+  busy.value = true
   error.value = ''
-  currentSessionId.value = sessionId
-  pending.value = null
-  confirmMessage.value = ''
-  const data = await getMessages(sessionId)
-  messages.value = data.messages || []
+  try {
+    await loadMessages(sessionId)
+    currentSessionId.value = sessionId
+    handoff.value = ''
+    confirmMessage.value = ''
+    previewKey.value++
+  } catch (err) {
+    showError(err)
+  } finally {
+    busy.value = false
+  }
 }
 
 async function createNewSession() {
+  if (locked.value) return
+  busy.value = true
+  error.value = ''
   try {
     const data = await createSession('')
     currentSessionId.value = data.session_id
     messages.value = []
     pending.value = null
+    interrupted.value = false
+    confirmMessage.value = ''
+    handoff.value = ''
+    previewKey.value++
     await refreshSessions()
   } catch (err) {
     showError(err)
+  } finally {
+    busy.value = false
   }
 }
 
 async function loadMessages(sessionId) {
   const data = await getMessages(sessionId)
   messages.value = data.messages || []
+  pending.value = data.pending || null
+  interrupted.value = !!data.interrupted
 }
 
 async function sendText(text, imageId = null) {
+  if (busy.value || pending.value || interrupted.value) return
+  busy.value = true
   error.value = ''
+  confirmMessage.value = ''
+  handoff.value = ''
   try {
     const sessionId = await ensureSession()
     const data = await sendChat(sessionId, text, imageId)
     pending.value = data.pending || null
-    confirmMessage.value = ''
     await loadMessages(sessionId)
     await refreshSessions()
   } catch (err) {
     showError(err)
+  } finally {
+    busy.value = false
   }
 }
 
@@ -159,38 +203,53 @@ function onUploaded({ imageId }) {
   sendText('归档这张发票', imageId)
 }
 
-async function onConfirm(record) {
-  if (!pending.value || !currentSessionId.value) return
+async function resumeTools() {
+  if (locked.value || !interrupted.value) return
+  busy.value = true
   error.value = ''
   try {
-    const data = await confirmAction(currentSessionId.value, pending.value.action_id, record)
-    pending.value = null
-    confirmMessage.value = data.written ? '' : '未写入：可能已存在或台账被拦截，请看会话中的工具结果'
+    const data = await resumeSession(currentSessionId.value)
     await loadMessages(currentSessionId.value)
+    if (data.followup_error) error.value = `后续模型回复失败：${data.followup_error}`
   } catch (err) {
-    confirmMessage.value = err.message
+    showError(err)
+  } finally {
+    busy.value = false
   }
 }
 
-async function onReject() {
-  if (!pending.value || !currentSessionId.value) return
+async function resolveAction(record) {
+  if (locked.value || !pending.value || !currentSessionId.value) return
+  busy.value = true
+  error.value = ''
+  confirmMessage.value = ''
+  const id = currentSessionId.value
+  const actionId = pending.value.action_id
   try {
-    await rejectAction(currentSessionId.value, pending.value.action_id)
-    pending.value = null
-    confirmMessage.value = ''
-    await loadMessages(currentSessionId.value)
+    const data = record === null
+      ? await rejectAction(id, actionId)
+      : await confirmAction(id, actionId, record)
+    pending.value = data.pending || null
+    confirmMessage.value = `台账结果：${data.message}`
+    if (data.followup_error) confirmMessage.value += `。后续模型回复失败：${data.followup_error}`
+    await loadMessages(id)
   } catch (err) {
-    confirmMessage.value = err.message
+    showError(err)
+  } finally {
+    busy.value = false
   }
 }
 
 async function onHandoff() {
-  if (!currentSessionId.value) return
+  if (locked.value || !currentSessionId.value) return
+  busy.value = true
   try {
     const data = await generateHandoff(currentSessionId.value)
     handoff.value = data.markdown
   } catch (err) {
     showError(err)
+  } finally {
+    busy.value = false
   }
 }
 
@@ -199,22 +258,33 @@ function onProfileChanged(newSettings) {
 }
 
 async function openInboxItem(item) {
+  if (inboxBusy.value || item.status !== 'pending_confirmation') return
+  inboxBusy.value = true
   error.value = ''
   try {
     const detail = await getInboxItem(item.id)
+    if (detail.status !== 'pending_confirmation') {
+      inboxTarget.value = null
+      await mobilePanel.value?.refresh()
+      return
+    }
     inboxTarget.value = {
       action_id: item.id,
       tool: 'append_invoice',
       preview: detail.record || {},
     }
-    inboxMessage.value = detail.error || detail.message || ''
+    inboxMessage.value = detail.error || detail.message ||
+      (detail.duplicate ? '台账中已存在相同发票，请核对后再操作。' : '')
   } catch (err) {
     showError(err)
+  } finally {
+    inboxBusy.value = false
   }
 }
 
 async function confirmInbox(record) {
-  if (!inboxTarget.value) return
+  if (inboxBusy.value || !inboxTarget.value) return
+  inboxBusy.value = true
   error.value = ''
   try {
     const data = await confirmInboxItem(inboxTarget.value.action_id, record)
@@ -224,20 +294,27 @@ async function confirmInbox(record) {
     } else {
       inboxMessage.value = data.message || '未写入：可能已存在'
     }
+    await mobilePanel.value?.refresh()
   } catch (err) {
     inboxMessage.value = err.message
+  } finally {
+    inboxBusy.value = false
   }
 }
 
 async function rejectInbox() {
-  if (!inboxTarget.value) return
+  if (inboxBusy.value || !inboxTarget.value) return
+  inboxBusy.value = true
   error.value = ''
   try {
     await rejectInboxItem(inboxTarget.value.action_id)
     inboxTarget.value = null
     inboxMessage.value = ''
+    await mobilePanel.value?.refresh()
   } catch (err) {
     inboxMessage.value = err.message
+  } finally {
+    inboxBusy.value = false
   }
 }
 </script>
@@ -265,6 +342,13 @@ async function rejectInbox() {
 .error {
   color: #fca5a5;
   font-size: 13px;
+}
+.result {
+  margin: 0;
+  padding: 10px;
+  background: #fff;
+  border-left: 3px solid #2563eb;
+  overflow-wrap: anywhere;
 }
 .layout {
   flex: 1;
@@ -305,6 +389,9 @@ async function rejectInbox() {
 }
 .session-list li.active {
   border-color: #2563eb;
+}
+.session-list li[aria-disabled="true"] {
+  cursor: wait;
 }
 .session-title {
   font-size: 14px;

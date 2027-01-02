@@ -31,7 +31,8 @@
         v-for="item in items"
         :key="item.id"
         class="inbox-item"
-        @click="emit('open-item', item)"
+        :class="{ selectable: item.status === 'pending_confirmation' }"
+        @click="item.status === 'pending_confirmation' && emit('open-item', item)"
       >
         <img :src="inboxImageUrl(item.id)" alt="缩略图" class="thumb" />
         <div class="item-main">
@@ -53,7 +54,8 @@
         </button>
       </li>
     </ul>
-    <div v-if="items.length === 0" class="muted empty">收件箱为空</div>
+    <div v-if="!inboxError && items.length === 0" class="muted empty">收件箱为空</div>
+    <div v-if="inboxError" class="error">{{ inboxError }}</div>
   </section>
 </template>
 
@@ -73,6 +75,7 @@ const link = ref(null)
 const items = ref([])
 const selectedIp = ref('')
 const error = ref('')
+const inboxError = ref('')
 const cacheBust = ref(0)
 let timer = null
 
@@ -97,21 +100,30 @@ function statusLabel(status) {
 }
 
 async function refresh() {
-  try {
-    const [linkData, inboxData] = await Promise.all([
-      getMobileLink(selectedIp.value || undefined),
-      listInbox(),
-    ])
+  const [linkResult, inboxResult] = await Promise.allSettled([
+    getMobileLink(selectedIp.value || undefined),
+    listInbox(),
+  ])
+  if (inboxResult.status === 'fulfilled') {
+    items.value = inboxResult.value.items
+    inboxError.value = ''
+  } else {
+    inboxError.value = inboxResult.reason.message
+  }
+  if (linkResult.status === 'fulfilled') {
+    const linkData = linkResult.value
     link.value = linkData
-    items.value = inboxData.items || []
     if (linkData.lan_ip && (!selectedIp.value || !linkData.candidates?.includes(selectedIp.value))) {
       selectedIp.value = linkData.lan_ip
     }
     error.value = ''
-  } catch (err) {
-    error.value = err.message
+  } else {
+    link.value = null
+    error.value = linkResult.reason.message
   }
 }
+
+defineExpose({ refresh })
 
 async function refreshQr() {
   try {
@@ -225,6 +237,8 @@ onUnmounted(() => {
   border: 1px solid #e2e8f0;
   border-radius: 6px;
   padding: 6px;
+}
+.inbox-item.selectable {
   cursor: pointer;
 }
 .thumb {

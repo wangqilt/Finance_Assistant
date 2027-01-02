@@ -3,7 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from backend.agent.tools import PendingAction, ToolError, ToolRegistry
+from backend.agent.tools import PendingAction, ToolBatch, ToolError, ToolRegistry
+from backend.providers.openai_compat import ToolCall
 
 SYSTEM_PROMPT = """你是财务发票助手。
 - 只通过提供的工具读写数据，不要凭空声称已经读过或写入文件。
@@ -37,8 +38,31 @@ class AgentLoop:
             return messages
         return [{"role": "system", "content": self.system_prompt}, *messages]
 
-    def run(self, messages: list[dict]) -> LoopOutcome:
-        for _ in range(self.max_turns):
+    def _execute_calls(
+        self, messages: list[dict], calls: list[ToolCall], turns_left: int
+    ) -> PendingAction | None:
+        for index, call in enumerate(calls):
+            try:
+                result = self.registry.execute(call.name, call.arguments, tool_call_id=call.id)
+            except ToolError as exc:
+                content = str(exc)
+            else:
+                if result.pending is not None:
+                    result.pending.continuation = ToolBatch(calls[index + 1:], turns_left)
+                    return result.pending
+                content = result.content
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
+        return None
+
+    def run(self, messages: list[dict], *, resume: ToolBatch | None = None) -> LoopOutcome:
+        turns = self.max_turns
+        if resume is not None:
+            turns = resume.turns_left
+            pending = self._execute_calls(messages, resume.remaining_calls, turns)
+            if pending is not None:
+                return LoopOutcome(None, messages, pending)
+
+        for turns_left in range(turns - 1, -1, -1):
             reply = self.provider.chat(
                 self._request_messages(messages),
                 tools=self.registry.schemas(),
@@ -62,32 +86,7 @@ class AgentLoop:
             }
             messages.append(assistant_message)
 
-            pending: PendingAction | None = None
-            for call in reply.tool_calls:
-                try:
-                    result = self.registry.execute(call.name, call.arguments, tool_call_id=call.id)
-                except ToolError as exc:
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": str(exc),
-                        }
-                    )
-                    continue
-
-                if result.pending is not None:
-                    pending = result.pending
-                    break
-
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": result.content,
-                    }
-                )
-
+            pending = self._execute_calls(messages, reply.tool_calls, turns_left)
             if pending is not None:
                 return LoopOutcome(None, messages, pending)
 

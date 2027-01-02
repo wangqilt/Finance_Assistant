@@ -108,15 +108,20 @@
           setStatus('二维码已失效，请在电脑上刷新二维码后重新扫码', true);
           return;
         }
-        if (!response.ok) return;
+        if (!response.ok) {
+          updateEntry(itemId, 'failed', '获取状态失败：' + response.status);
+          if (response.status >= 500) setTimeout(() => poll(itemId), 5000);
+          return;
+        }
         const data = await response.json();
         updateEntry(itemId, data.status, data.error);
-        if (data.status === 'uploaded' || data.status === 'processing') {
-          setTimeout(() => poll(itemId), 1500);
+        if (data.status !== 'confirmed' && data.status !== 'dismissed') {
+          const delay = data.status === 'uploaded' || data.status === 'processing' ? 1500 : 5000;
+          setTimeout(() => poll(itemId), delay);
         }
       } catch (err) {
-        // 网络暂时不可达时保留当前状态，下次重试
-        setTimeout(() => poll(itemId), 1500);
+        entries.get(itemId).error.textContent = '暂时连不上电脑，正在重试';
+        setTimeout(() => poll(itemId), 5000);
       }
     }
 
@@ -145,8 +150,8 @@
           setStatus('二维码已失效，请在电脑上刷新二维码后重新扫码', true);
           return;
         }
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
+        const data = await response.json();
+        if (!response.ok || !data.item_id) {
           errorEl.textContent = data.detail || ('上传失败：' + response.status);
           return;
         }
