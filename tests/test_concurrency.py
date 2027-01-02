@@ -1,12 +1,15 @@
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from backend.invoice.ocr import CachedOcrEngine
+from backend.invoice import sheet
 from backend.invoice.schema import InvoiceRecord
 from backend.invoice.sheet import AppendResult, append_record
 from backend.providers.openai_compat import OpenAICompatProvider
+from conftest import _make_ledger
 
 
 class _Resp:
@@ -97,3 +100,32 @@ def test_append_record_holds_ledger_lock(tmp_path, monkeypatch):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert max_active == 1
+
+
+def test_background_lookup_releases_workbook_before_replace(tmp_path, monkeypatch):
+    ledger = _make_ledger(tmp_path / "ledger.xlsx")
+    mapping = {"invoice_number": "发票号码"}
+    reading = threading.Event()
+    release = threading.Event()
+    load = sheet.load_workbook
+
+    def wait_while_open(*args, **kwargs):
+        if not reading.is_set():
+            with ledger.open("rb"):
+                reading.set()
+                assert release.wait(5)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(sheet, "load_workbook", wait_while_open)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lookup = pool.submit(sheet.find_existing, ledger, mapping, None, "123")
+        assert reading.wait(5)
+        write = pool.submit(append_record, ledger, mapping, InvoiceRecord(invoice_number="123"), tmp_path / "bk")
+        try:
+            write.result(timeout=0.5)
+        except TimeoutError:
+            pass
+        finally:
+            release.set()
+        assert lookup.result() is None
+        assert write.result().status == "written"

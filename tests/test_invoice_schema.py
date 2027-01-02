@@ -22,6 +22,7 @@ def test_normalize_date(raw, expected):
 
 @pytest.mark.parametrize("raw,expected", [
     ("¥1,234.50", Decimal("1234.50")), ("１２３４.５", Decimal("1234.50")),
+    ("-￥1,234.50元", Decimal("-1234.50")), ("￥-1,234.50", Decimal("-1234.50")),
     (1234.5, Decimal("1234.50")), ("-12.30", Decimal("-12.30")), ("", None), ("ab", None),
 ])
 def test_normalize_amount(raw, expected):
@@ -50,3 +51,11 @@ def test_record_forbids_unknown_fields():
 
 def test_field_labels_cover_every_field():
     assert set(FIELD_LABELS) == set(InvoiceRecord.model_fields)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"issue_date": "2026-02-30"}, {"total": "1,23"}, {"tax_amount": "一百元"}, {"tax_rate": "NaN"},
+])
+def test_nonempty_invalid_fields_cannot_disappear_or_change_value(invalid):
+    with pytest.raises(ValidationError):
+        InvoiceRecord.model_validate(invalid)

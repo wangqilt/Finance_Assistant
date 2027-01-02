@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import pytest
 from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
@@ -7,6 +9,7 @@ from backend.invoice.sheet import (
     LedgerError,
     append_record,
     audit_workbook,
+    find_existing,
     load_mapping,
 )
 from conftest import _add_bar_chart, _default_mapping_file, _make_ledger
@@ -102,3 +105,68 @@ def test_duplicate_without_code_matches_number_only(tmp_path, mapping):
     res = append_record(ledger_path, mapping, InvoiceRecord(invoice_number="123", invoice_code=None), tmp_path / "bk")
     assert res.status == "duplicate"
     assert load_workbook(ledger_path).active.max_row == 2
+
+
+def test_unmapped_code_uses_number_for_lookup_and_write(tmp_path, ledger, mapping):
+    del mapping["invoice_code"]
+    backup = tmp_path / "bk"
+    first = InvoiceRecord(invoice_number="00123", invoice_code="044")
+    assert append_record(ledger, mapping, first, backup).status == "written"
+    assert find_existing(ledger, mapping, "045", "00123")["发票号码"] == "00123"
+    duplicate = append_record(ledger, mapping, InvoiceRecord(invoice_number="00123", invoice_code="045"), backup)
+    assert duplicate.status == "duplicate" and "号码" in duplicate.message
+    assert load_workbook(ledger).active.max_row == 2
+
+
+def test_mapped_codes_stay_distinct_and_backups_never_collide(tmp_path, ledger, mapping, monkeypatch):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 31, 12, 0, 0)
+
+    monkeypatch.setattr("backend.invoice.sheet.datetime", FixedClock)
+    backup = tmp_path / "bk"
+    for code in ("044", "045"):
+        result = append_record(ledger, mapping, InvoiceRecord(invoice_number="007", invoice_code=code), backup)
+        assert result.status == "written"
+    assert sorted(load_workbook(p).active.max_row for p in backup.glob("l-*.xlsx")) == [1, 2]
+
+
+def test_failed_excel_save_preserves_original_bytes(tmp_path, ledger, mapping, monkeypatch):
+    original = ledger.read_bytes()
+
+    def fail_after_opening(self, filename):
+        with open(filename, "wb") as stream:
+            stream.write(b"partial")
+        raise OSError("模拟写入中断")
+
+    monkeypatch.setattr(Workbook, "save", fail_after_opening)
+    with pytest.raises(LedgerError, match="模拟写入中断"):
+        append_record(ledger, mapping, InvoiceRecord(invoice_number="008"), tmp_path / "bk")
+    assert ledger.read_bytes() == original
+    assert next((tmp_path / "bk").glob("*.xlsx")).read_bytes() == original
+    assert list(tmp_path.glob("*.xlsx")) == [ledger]
+
+
+def test_first_sheet_configured_header_and_literal_text(tmp_path, ledger, mapping):
+    wb = load_workbook(ledger)
+    wb.active.insert_rows(1)
+    wb.active["A1"] = "台账标题"
+    wb.create_sheet("另一个表")
+    wb.active = 1
+    wb.save(ledger)
+    result = append_record(ledger, mapping, InvoiceRecord(invoice_number="007", seller_name="=示例"),
+                           tmp_path / "bk", header_row=2)
+    assert result.row == 3
+    saved = load_workbook(ledger)
+    assert saved.worksheets[0]["D3"].data_type == "s"
+    assert saved.worksheets[0]["D3"].value == "=示例"
+    assert saved.worksheets[1].max_row == 1
+    assert find_existing(ledger, mapping, None, "007", header_row=2)["发票号码"] == "007"
+
+
+def test_conflicting_mapping_is_rejected_before_write(tmp_path, ledger, mapping):
+    mapping["total"] = "A"
+    with pytest.raises(LedgerError, match="同一列"):
+        append_record(ledger, mapping, InvoiceRecord(invoice_number="009", total="1.11"), tmp_path / "bk")
+    assert load_workbook(ledger).active.max_row == 1

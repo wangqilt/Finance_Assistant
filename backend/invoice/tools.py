@@ -5,8 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from openpyxl import load_workbook
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.agent.session import SessionStore
 from backend.agent.tools import ToolRegistry
@@ -19,6 +18,7 @@ from backend.invoice.sheet import (
     append_record,
     find_existing,
     load_mapping,
+    recent_rows,
 )
 
 
@@ -31,7 +31,7 @@ class ToolContext:
 
 
 class ParseInvoiceArgs(BaseModel):
-    image_id: str
+    image_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class FindInvoiceArgs(BaseModel):
@@ -40,51 +40,22 @@ class FindInvoiceArgs(BaseModel):
 
 
 class ListArgs(BaseModel):
-    limit: int = 5
+    limit: int = Field(default=5, gt=0)
 
 
 def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
-def _sheet_path(settings: Settings) -> Path:
-    path = Path(settings.sheet_path)
-    return path if path.is_absolute() else settings.root / path
-
-
 def _mapping_path(settings: Settings) -> Path:
     return settings.root / "config" / "column_mapping.yaml"
-
-
-def _recent_rows(path: Path, sheet_name: str, limit: int) -> list[dict[str, Any]]:
-    wb = load_workbook(path, data_only=False)
-    try:
-        ws = wb[sheet_name] if sheet_name else wb.active
-    except KeyError as exc:
-        raise LedgerError(f"工作表不存在: {sheet_name}") from exc
-    first_row = next(ws.iter_rows(min_row=1, max_row=1), None)
-    headers = [cell.value for cell in first_row] if first_row else []
-    rows = list(ws.iter_rows(min_row=2, values_only=True))
-    if limit > 0:
-        rows = rows[-limit:]
-    result: list[dict[str, Any]] = []
-    for values in rows:
-        if all(value is None for value in values):
-            continue
-        result.append(
-            {
-                (str(header).strip() if header is not None else str(i)): value
-                for i, (header, value) in enumerate(zip(headers, values))
-            }
-        )
-    return result
 
 
 def build_registry(ctx: ToolContext) -> ToolRegistry:
     registry = ToolRegistry()
     settings = ctx.settings
     mapping = load_mapping(_mapping_path(settings))
-    sheet_path = _sheet_path(settings)
+    sheet_path = settings.ledger_path
 
     @registry.register(
         "parse_invoice",
@@ -123,6 +94,7 @@ def build_registry(ctx: ToolContext) -> ToolRegistry:
                 args.invoice_code,
                 args.invoice_number,
                 settings.sheet_name,
+                settings.header_row,
             )
         except LedgerError as exc:
             return _json({"error": str(exc)})
@@ -137,8 +109,8 @@ def build_registry(ctx: ToolContext) -> ToolRegistry:
     )
     def list_recent_invoices(args: ListArgs) -> str:
         try:
-            rows = _recent_rows(sheet_path, settings.sheet_name, args.limit)
-        except (LedgerError, FileNotFoundError) as exc:
+            rows = recent_rows(sheet_path, settings.sheet_name, settings.header_row, args.limit)
+        except LedgerError as exc:
             return _json({"error": str(exc)})
         return _json({"rows": rows})
 
@@ -150,19 +122,13 @@ def build_registry(ctx: ToolContext) -> ToolRegistry:
     )
     def append_invoice(record: InvoiceRecord) -> str:
         try:
-            find_existing(
-                sheet_path,
-                mapping,
-                record.invoice_code,
-                record.invoice_number,
-                settings.sheet_name,
-            )
             result = append_record(
                 sheet_path,
                 mapping,
                 record,
                 settings.backups_dir,
                 settings.sheet_name,
+                settings.header_row,
             )
         except LedgerError as exc:
             return _json({"error": str(exc)})

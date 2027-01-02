@@ -1,9 +1,12 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
+import pytest
 from openpyxl import load_workbook
 
 from backend.agent.session import SessionStore
+from backend.agent.tools import ToolError
 from backend.config import Profile, Settings
 from backend.invoice.ocr import CachedOcrEngine
 from backend.invoice.tools import ToolContext, build_registry
@@ -97,3 +100,23 @@ def test_find_invoice_and_list_recent(tmp_path):
     ctx, reg = _ctx(tmp_path)
     assert json.loads(reg.execute("find_invoice", '{"invoice_number": "123", "invoice_code": "044"}').content)["exists"] is True
     assert len(json.loads(reg.execute("list_recent_invoices", '{"limit": 3}').content)["rows"]) >= 1
+
+
+def test_excel_dates_and_header_row_are_consistent_across_tools(tmp_path):
+    ctx, _ = _ctx(tmp_path)
+    wb = load_workbook(ctx.settings.sheet_path)
+    ws = wb.active
+    ws.insert_rows(1)
+    ws["A1"] = "发票清单"
+    ws["C3"] = datetime(2026, 12, 2)
+    ws["A4"].number_format = "0"
+    wb.save(ctx.settings.sheet_path)
+    ctx.settings.header_row = 2
+    reg = build_registry(ctx)
+    recent = json.loads(reg.execute("list_recent_invoices", {"limit": 1}).content)
+    assert recent["rows"][0]["开票日期"].startswith("2026-12-02")
+    args = {"invoice_number": "123", "invoice_code": "044"}
+    assert json.loads(reg.execute("find_invoice", args).content)["row"] == recent["rows"][0]
+    assert json.loads(reg.execute_confirmed("append_invoice", args).content)["status"] == "duplicate"
+    with pytest.raises(ToolError):
+        reg.execute("list_recent_invoices", {"limit": 0})

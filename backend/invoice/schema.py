@@ -69,13 +69,11 @@ def normalize_amount(value: Any) -> Decimal | None:
         text = _nfkc(value).strip()
         if not text:
             return None
-        for token in ("¥", "￥", ",", "元"):
-            text = text.replace(token, "")
-        text = re.sub(r"\s+", "", text)
-        if not text:
+        text = re.sub(r"^([+-]?)¥\s*", r"\1", text.removesuffix("元")).strip()
+        if "," in text and not re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", text):
             return None
         try:
-            raw = Decimal(text)
+            raw = Decimal(text.replace(",", ""))
         except InvalidOperation:
             return None
 
@@ -100,41 +98,25 @@ def normalize_tax_rate(value: Any) -> str | None:
     if isinstance(value, bool):
         return None
 
-    if isinstance(value, (int, float, Decimal)):
-        number = Decimal(str(value))
-        if number <= 1:
-            number *= 100
-        return f"{_format_number(number)}%"
-
     text = _nfkc(value).strip()
     if not text:
         return None
 
-    if text.endswith("%"):
-        try:
-            number = Decimal(text[:-1].strip())
-        except InvalidOperation:
-            return None
-        return f"{_format_number(number)}%"
-
+    percent = text.endswith("%")
     try:
-        number = Decimal(text)
+        number = Decimal(text.removesuffix("%").strip())
     except InvalidOperation:
-        return text
+        return None if percent else text
 
-    if number <= 1:
+    if not number.is_finite():
+        return None
+    if not percent and number <= 1:
         number *= 100
     return f"{_format_number(number)}%"
 
 
-def _normalize_tax_rate_validator(value: Any) -> Any:
-    if value is None:
-        return None
-    return normalize_tax_rate(value)
-
-
 class InvoiceRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     invoice_type: str | None = None
     invoice_code: str | None = None
@@ -153,14 +135,23 @@ class InvoiceRecord(BaseModel):
     @field_validator("issue_date", mode="before")
     @classmethod
     def _validate_issue_date(cls, value: Any) -> str | None:
-        return normalize_date(value)
+        normalized = normalize_date(value)
+        if normalized is None and value is not None and str(value).strip():
+            raise ValueError("开票日期无效，请使用 YYYY-MM-DD")
+        return normalized
 
     @field_validator("amount_excl_tax", "tax_amount", "total", mode="before")
     @classmethod
     def _validate_amount(cls, value: Any) -> Decimal | None:
-        return normalize_amount(value)
+        normalized = normalize_amount(value)
+        if normalized is None and value is not None and str(value).strip():
+            raise ValueError("金额无效，请检查数字和千分位")
+        return normalized
 
     @field_validator("tax_rate", mode="before")
     @classmethod
     def _validate_tax_rate(cls, value: Any) -> str | None:
-        return _normalize_tax_rate_validator(value)
+        normalized = normalize_tax_rate(value)
+        if normalized is None and value is not None and str(value).strip():
+            raise ValueError("税率无效")
+        return normalized
